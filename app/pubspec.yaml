@@ -1,0 +1,41 @@
+name: velaria
+description: "Velaria — 跨平台互动叙事与剧本舞台。"
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.13.7
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  intl: any
+  crypto: 3.0.8
+  audioplayers: 6.8.1
+  path: ^1.9.1
+  path_provider: 2.1.6
+  interactive_client:
+    path: ../sdk/dart
+  file_selector: ^1.1.0
+  flutter_markdown_plus: ^1.0.12
+  markdown: ^7.3.1
+  url_launcher: ^6.3.3
+  record: 7.2.0
+  video_player: 2.14.1
+  video_player_platform_interface: 6.9.0
+  video_player_win: 3.3.1
+  webview_flutter: ^4.13.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  file_selector_platform_interface: ^2.7.0
+  webview_flutter_platform_interface: ^2.10.0
+
+flutter:
+  uses-material-design: true

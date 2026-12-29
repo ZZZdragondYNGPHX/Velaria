@@ -1,0 +1,24 @@
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+boa_engine.workspace = true
+api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+jieba-rs.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+base64 = "=0.22.1"
+argon2 = "0.5.3"
+chacha20poly1305 = "0.10.1"
+rand = "=0.8.8"
+zeroize = "1"
+url = "2"
+
+zip.workspace = true
+tempfile.workspace = true

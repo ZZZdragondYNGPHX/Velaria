@@ -1,0 +1,22 @@
+[package]
+name = "native-adapter"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+api.workspace = true
+runtime.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+flutter_rust_bridge = { version = "=2.13.0", default-features = false, features = ["rust-async", "thread-pool", "dart-opaque"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ai.workspace = true
+jni = { version = "=0.21.1", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }

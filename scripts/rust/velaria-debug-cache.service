@@ -1,0 +1,10 @@
+[Unit]
+Description=Trim idle Velaria Rust debug caches
+ConditionPathExists=%h/Projects/VelariaBuild/tools/trim_debug_cache.py
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/VelariaBuild
+ExecStart=/usr/bin/python3 -I -B tools/trim_debug_cache.py . --apply
+Nice=15
+IOSchedulingClass=idle

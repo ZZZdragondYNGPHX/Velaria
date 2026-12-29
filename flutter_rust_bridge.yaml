@@ -1,0 +1,8 @@
+rust_input: crate::bridge
+rust_root: crates/native/
+dart_output: sdk/dart/lib/src/native
+dart_root: sdk/dart/
+rust_output: crates/native/src/frb_generated.rs
+web: false
+dart_format: true
+dart_fix: false

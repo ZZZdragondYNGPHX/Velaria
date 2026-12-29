@@ -1,0 +1,82 @@
+{
+  "boa_ast": {
+    "version": "0.22.0",
+    "file": "boa.txt"
+  },
+  "boa_engine": {
+    "version": "0.22.0",
+    "file": "boa.txt"
+  },
+  "boa_gc": {
+    "version": "0.22.0",
+    "file": "boa.txt"
+  },
+  "boa_interner": {
+    "version": "0.22.0",
+    "file": "boa.txt"
+  },
+  "boa_macros": {
+    "version": "0.22.0",
+    "file": "boa.txt"
+  },
+  "boa_parser": {
+    "version": "0.22.0",
+    "file": "boa.txt"
+  },
+  "boa_string": {
+    "version": "0.22.0",
+    "file": "boa.txt"
+  },
+  "small_btree": {
+    "version": "0.1.0",
+    "file": "boa.txt"
+  },
+  "tag_ptr": {
+    "version": "0.1.0",
+    "file": "boa.txt"
+  },
+  "flutter_rust_bridge": {
+    "version": "2.13.0",
+    "file": "flutter-rust-bridge.txt"
+  },
+  "flutter_rust_bridge_macros": {
+    "version": "2.13.0",
+    "file": "flutter-rust-bridge.txt"
+  },
+  "include-flate-codegen": {
+    "version": "0.3.5",
+    "file": "include-flate.txt"
+  },
+  "include-flate-compress": {
+    "version": "0.3.5",
+    "file": "include-flate.txt"
+  },
+  "jieba-rs": {
+    "version": "0.11.0",
+    "file": "jieba.txt"
+  },
+  "jieba-macros": {
+    "version": "0.11.0",
+    "file": "jieba.txt"
+  },
+  "mlua-sys": {
+    "version": "0.13.0",
+    "file": "mlua-sys.txt"
+  },
+  "tree-sitter-luau": {
+    "version": "1.2.0",
+    "file": "tree-sitter-luau.txt"
+  },
+  "hound": {
+    "version": "3.5.1",
+    "file": "hound.txt"
+  },
+  "cesu8": {
+    "version": "1.1.0",
+    "file": "cesu8.txt"
+  },
+  "jni-sys-macros": {
+    "version": "0.4.1",
+    "file": "jni-sys-macros.txt"
+  }
+}

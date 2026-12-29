@@ -1,0 +1,10 @@
+name: interactive_client
+description: Velaria 的公开 Dart 客户端
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.13.7 <4.0.0'
+dependencies:
+  flutter_rust_bridge: 2.13.0
+dev_dependencies:
+  test: ^1.25.0

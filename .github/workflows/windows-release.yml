@@ -1,0 +1,92 @@
+name: Windows Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: '1'
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check Windows build tools
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ x64 and CMake tools are required.' }
+          $sdkHeaders = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include\*\um\Windows.h"
+          if (!$sdkHeaders) { throw 'Windows SDK headers not found.' }
+          Write-Host "Visual Studio $vs, Windows SDK $($sdkHeaders[-1].FullName)"
+          foreach ($tool in '7z', 'cmake', 'nuget', 'python', 'rustup') { (Get-Command $tool).Source }
+          python -c "import sys; print(sys.version); assert sys.version_info >= (3, 11)"
+          # rustup reads rust-toolchain.toml in this directory.
+          rustup show active-toolchain
+          rustup target add x86_64-pc-windows-msvc
+          $rust = rustc -vV
+          if ($rust -notcontains 'host: x86_64-pc-windows-msvc') { throw "MSVC toolchain required: $rust" }
+          $rust
+
+      - name: Install verified Flutter 3.47.9
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = Join-Path $env:RUNNER_TEMP 'flutter-sdk.zip'
+          $base = Join-Path $env:RUNNER_TEMP 'vela'
+          New-Item -ItemType Directory -Path $base | Out-Null
+          curl.exe --fail --location --retry 3 --silent --show-error --output $zip https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_3.47.9-stable.zip
+          $expected = 'd8e2b5977e09082c6440f89dc1aa887b94c8fbcc3b39222797046295a3f68a9e'
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash -ne $expected) { throw 'Flutter SDK checksum mismatch.' }
+          7z x $zip "-o$base" '-bso0' '-bsp0'
+          Remove-Item -LiteralPath $zip
+          $sdk = Join-Path $base 'flutter'
+          & "$sdk\bin\flutter.bat" config --enable-windows-desktop
+          & "$sdk\bin\flutter.bat" --version
+          "VELARIA_BUILD=$base" >> $env:GITHUB_ENV
+          "VELARIA_FRONTEND_BUILD=$base\output" >> $env:GITHUB_ENV
+          "VELARIA_FLUTTER_SDK=$sdk" >> $env:GITHUB_ENV
+
+      - name: Build with the pinned WebView2 SDK, relocate and verify Windows Release
+        run: |
+          $log = Join-Path $env:VELARIA_BUILD 'windows-release.log'
+          Start-Transcript -Path $log
+          try {
+            & ./scripts/app/build-windows.ps1 -FlutterSdkPath $env:VELARIA_FLUTTER_SDK -Release -Verify
+            $project = Get-Content -Raw "$env:VELARIA_FRONTEND_BUILD/windows-build/*/app/build/windows/x64/runner/velaria.vcxproj"
+            if ($project -notmatch 'VELARIA_HAS_WEBVIEW2=1' -or $project -notmatch 'WebView2LoaderStatic.lib') {
+              throw 'The Windows release must link the WebView2 static loader.'
+            }
+          } finally { Stop-Transcript }
+
+      - name: Upload verified ZIP and SHA-256
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-x64-release-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/vela/output/releases/*.zip
+            ${{ runner.temp }}/vela/output/releases/*.zip.sha256
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload build and test evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-validation-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/vela/windows-release.log
+            ${{ runner.temp }}/vela/output/windows-build/*/verification/*/result.json
+          if-no-files-found: warn
