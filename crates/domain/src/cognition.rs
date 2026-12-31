@@ -179,7 +179,8 @@ record!(DirectorChatTurn {
 record!(DirectedProposal { title: String, steps: Vec<String> });
 record!(DirectorConferResult { reply: String, proposal: Option<DirectedProposal> });
 record!(DirectorStateView {
-    backstage: DirectorBackstage, clock_threads: Vec<Thread>, backstage_running: bool
+    backstage: DirectorBackstage, clock_threads: Vec<Thread>, backstage_running: bool,
+    backstage_error: Option<String>
 });
 tags!(StageBeat {
     LiveScene,
@@ -237,6 +238,7 @@ record!(PassageCard {
 });
 record!(NodeMeta {
     chronicle_status: Option<String>,
+    chronicle_error: Option<String>,
     cards: Vec<PassageCard>,
     finish_reason: Option<FinishReason>,
     facts: u32,
@@ -513,9 +515,6 @@ pub struct ThreadPatch {
     // Absolute progress comes only from the template or the authorized snapshot.
     #[serde(skip)]
     pub pressure: u32,
-    // Re-extraction replaces this turn's contribution, including a zero delta.
-    #[serde(skip)]
-    pub pressure_before_turn: Option<u32>,
 }
 
 impl From<Thread> for ThreadPatch {
@@ -534,7 +533,6 @@ impl From<Thread> for ThreadPatch {
             visibility: t.visibility,
             clock_kind: Some(t.clock_kind),
             pressure: t.pressure,
-            pressure_before_turn: None,
             pressure_max: Some(t.pressure_max),
             pressure_delta: None,
         }
@@ -1069,6 +1067,20 @@ impl WorldState {
             {
                 continue;
             }
+            // Re-extract from the preceding version. Only confirmed proofs
+            // survive a same-turn update, never its prose or pressure delta.
+            if replacing_depth == Some(t.depth) {
+                if let Some(previous) = latest.get_mut(&t.id) {
+                    for id in t.evidence_claim_ids {
+                        if !previous.evidence_claim_ids.contains(&id)
+                            && self.claims.iter().any(|c| c.id == id && c.confirmed)
+                        {
+                            previous.evidence_claim_ids.push(id);
+                        }
+                    }
+                }
+                continue;
+            }
             t.deadline = t.due_world_time.map(|at| self.clock.deadline(at));
             t.first_depth = latest.get(&t.id).map_or(t.depth, |old| old.first_depth);
             latest.insert(t.id.clone(), t);
@@ -1474,7 +1486,7 @@ pub fn compile(
                 .ok_or_else(|| reject("线索不在当前分支。"))?;
             t.clock_kind.get_or_insert(old.clock_kind);
             t.pressure_max.get_or_insert(old.pressure_max);
-            t.pressure = t.pressure_before_turn.unwrap_or(old.pressure);
+            t.pressure = old.pressure;
             if t.title.trim().is_empty() {
                 t.title.clone_from(&old.title);
             }

@@ -63,7 +63,7 @@ Future<({StyleVm style, bool extracted})?> chooseStyleDraft(
       children: [
         for (final (title, icon) in const [
           ('空白新建', Icons.note_add_outlined),
-          ('从内置配方新建', Icons.auto_stories_outlined),
+          ('从内置预设新建', Icons.auto_stories_outlined),
           ('从范文提炼', Icons.auto_awesome_outlined),
         ])
           ListTile(
@@ -103,7 +103,7 @@ Future<({StyleVm style, bool extracted})?> chooseStyleDraft(
     builder: (ctx) => FutureBuilder(
       future: catalog,
       builder: (_, snapshot) {
-        if (snapshot.hasError) return Text('读取配方失败：${snapshot.error}');
+        if (snapshot.hasError) return Text('读取预设失败：${snapshot.error}');
         if (!snapshot.hasData) return const LinearProgressIndicator();
         return Column(
           mainAxisSize: MainAxisSize.min,
@@ -116,7 +116,13 @@ Future<({StyleVm style, bool extracted})?> chooseStyleDraft(
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => Navigator.pop(
                   ctx,
-                  recipe.copyWith(id: '', isDefault: false),
+                  recipe.copyWith(
+                    id: '',
+                    isDefault: false,
+                    group: library.selectedGroup == '全部'
+                        ? '未分组'
+                        : library.selectedGroup,
+                  ),
                 ),
               ),
           ],

@@ -470,7 +470,8 @@ class NativeVelariaGateway implements VelariaGateway {
                   GatewayBackgroundEvent(
                     kind: 'lan_sync_finished',
                     syncSummary: summary,
-                    errorMessage: error?.message,
+                    errorMessage: error == null ? null : formatApiError(error),
+                    error: error,
                   ),
                 );
               case sdk.EventActiveTasksChanged(:final tasks):
@@ -511,7 +512,8 @@ class NativeVelariaGateway implements VelariaGateway {
                     kind: 'evolution_failed',
                     sessionId: sessionId,
                     nodeId: nodeId,
-                    errorMessage: error.message,
+                    errorMessage: formatApiError(error),
+                    error: error,
                   ),
                 );
               case sdk.EventRestored():
@@ -700,14 +702,20 @@ class NativeVelariaGateway implements VelariaGateway {
     return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
   }
 
+  static String? normalizeChronicleError(String? raw) {
+    final trimmed = raw?.trim();
+    return (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+  }
+
   static EvolutionSummaryVm? mapNodeMeta(sdk.NodeMeta meta) {
     final worldChanges = meta.facts + meta.trackers + meta.threads;
     final status = normalizeChronicleStatus(meta.chronicleStatus);
-    final needsBackfill = status == 'stale' || status == 'failed';
+    final error = normalizeChronicleError(meta.chronicleError);
     if (worldChanges == 0 &&
         meta.tools.isEmpty &&
         meta.dice.isEmpty &&
-        !needsBackfill) {
+        status == null &&
+        error == null) {
       return null;
     }
     final highlights = <String>[
@@ -733,6 +741,7 @@ class NativeVelariaGateway implements VelariaGateway {
           .map((t) => t.summary.isEmpty ? t.name : '${t.name} → ${t.summary}')
           .toList(growable: false),
       chronicleStatus: status,
+      chronicleError: error,
     );
   }
 
@@ -1118,12 +1127,19 @@ class NativeVelariaGateway implements VelariaGateway {
               text: node.content,
             );
 
+      final nodeModelName =
+          (node.modelName != null && node.modelName!.trim().isNotEmpty)
+          ? node.modelName!.trim()
+          : null;
+
       passages.add(
         PassageVm(
           id: node.id,
           floor: node.depth > 0 ? node.depth : i + 1,
           kind: kind,
           content: node.content,
+          modelName: nodeModelName,
+          isOpening: node.isOpening,
           thinking: (node.thinking != null && node.thinking!.trim().isNotEmpty)
               ? node.thinking
               : null,
@@ -2184,6 +2200,7 @@ class NativeVelariaGateway implements VelariaGateway {
     String? guidance,
     String? profileId,
     bool regenerate = false,
+    bool retryPendingUser = false,
     String? avoidSummary,
   }) {
     final overrideId = profileId ?? _sessionModelOverrides[sessionId];
@@ -2193,6 +2210,7 @@ class NativeVelariaGateway implements VelariaGateway {
       guidance: guidance,
       profileId: overrideId?.isNotEmpty == true ? overrideId : null,
       regenerate: regenerate,
+      retryPendingUser: retryPendingUser,
       avoidSummary: avoidSummary,
     );
   }
@@ -2206,6 +2224,12 @@ class NativeVelariaGateway implements VelariaGateway {
   @override
   Future<sdk.DirectorStateView> directorState(String sessionId) =>
       client.directorState(sessionId);
+
+  @override
+  Future<sdk.DirectorStateView> refreshDirectorCues(
+    String sessionId, {
+    String? profileId,
+  }) => client.refreshDirectorCues(sessionId, profileId: profileId);
 
   @override
   Future<sdk.DirectorConferResult> conferDirector(
@@ -2336,6 +2360,7 @@ class NativeVelariaGateway implements VelariaGateway {
     String sessionId, {
     String? directorPreviewId,
     sdk.DirectorBriefPatch? directorBriefOverride,
+    bool retryPendingUser = false,
     StageStreamCallback? onStream,
   }) async {
     final profileId = _sessionModelOverrides[sessionId];
@@ -2346,6 +2371,7 @@ class NativeVelariaGateway implements VelariaGateway {
         profileId: profileId?.isNotEmpty == true ? profileId : null,
         directorPreviewId: directorPreviewId,
         directorBriefOverride: directorBriefOverride,
+        retryPendingUser: retryPendingUser,
       ),
     );
     return _followGeneration(sessionId, gen, onStream: onStream);
@@ -2372,6 +2398,25 @@ class NativeVelariaGateway implements VelariaGateway {
     );
     onStream?.call(accepted: true);
     return _followGeneration(sessionId, gen, onStream: onStream);
+  }
+
+  @override
+  Future<ReplyVariantsVm> listReplyVariants(String sessionId) async {
+    final raw = await client.listReplyVariants(sessionId);
+    return ReplyVariantsVm.fromSdk(raw);
+  }
+
+  @override
+  Future<StageStateVm> selectReplyVariant(
+    String sessionId,
+    String nodeId,
+  ) async {
+    await client.selectReplyVariant(sessionId, nodeId);
+    try {
+      return await loadSession(sessionId);
+    } catch (error) {
+      throw ReplyVariantSwitchedReloadFailure(error);
+    }
   }
 
   @override
@@ -2436,19 +2481,31 @@ class NativeVelariaGateway implements VelariaGateway {
     String branchName,
   ) async {
     await client.forkBranch(sessionId, passageId, branchName);
-    return loadSession(sessionId);
+    try {
+      return await loadSession(sessionId);
+    } catch (error) {
+      throw StageSwitchedReloadFailure(error, actionLabel: '创建并切换世界线');
+    }
   }
 
   @override
   Future<StageStateVm> switchBranch(String sessionId, String branchId) async {
     final refs = await client.refs(sessionId, page: const sdk.Page(limit: 200));
     final target = refs.where((r) => r.id == branchId).firstOrNull;
-    if (target != null && target.kind == sdk.RefKind.bookmark) {
+    final isBookmark = target != null && target.kind == sdk.RefKind.bookmark;
+    if (isBookmark) {
       await client.restoreBookmark(branchId);
     } else {
       await client.switchBranch(sessionId, branchId);
     }
-    return loadSession(sessionId);
+    try {
+      return await loadSession(sessionId);
+    } catch (error) {
+      throw StageSwitchedReloadFailure(
+        error,
+        actionLabel: isBookmark ? '恢复书签' : '切换世界线',
+      );
+    }
   }
 
   @override
@@ -2543,8 +2600,9 @@ class NativeVelariaGateway implements VelariaGateway {
   @override
   Future<sdk.NodeMeta> backfillChronicle(
     String sessionId,
-    String nodeId,
-  ) => client.backfillChronicle(sessionId, nodeId);
+    String nodeId, {
+    bool force = false,
+  }) => client.backfillChronicle(sessionId, nodeId, force: force);
 
   @override
   Future<String> exportCognition(
@@ -3069,6 +3127,7 @@ class NativeVelariaGateway implements VelariaGateway {
   Future<StyleCatalogVm> getStyleCatalog() async {
     final catalog = await client.getStyleCatalog();
     return StyleCatalogVm(
+      catalog.axes.map(StyleAxisVm.fromSdk).toList(),
       catalog.components,
       catalog.recipes.map(StyleVm.fromSdk).toList(),
     );

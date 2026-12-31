@@ -56,13 +56,17 @@ async fn server(responses: Vec<String>) -> (String, JoinHandle<Vec<String>>) {
 fn sse(delta: Value) -> String {
     format!(
         "data: {}\n\ndata: [DONE]\n\n",
-        json!({"choices":[{"delta":delta,"finish_reason":delta.get("tool_calls").map(|_| "tool_calls")}]})
+        json!({"choices":[{"delta":delta,"finish_reason":if delta.get("tool_calls").is_some() { "tool_calls" } else { "stop" }}]})
     )
 }
 fn call(name: &str, args: Value) -> String {
     sse(json!({"tool_calls":[{"index":0,"function":{"name":name,"arguments":args.to_string()}}]}))
 }
 async fn wait(f: &Fixture, g: &Value, end: &str) -> Vec<Value> {
+    wait_n(f, g, end, 1).await
+}
+
+async fn wait_n(f: &Fixture, g: &Value, end: &str, mut remaining: usize) -> Vec<Value> {
     let mut cursor = g["cursor"].clone();
     let mut all = vec![];
     for _ in 0..20 {
@@ -77,7 +81,10 @@ async fn wait(f: &Fixture, g: &Value, end: &str) -> Vec<Value> {
             }
             all.push(event.clone());
             if event["type"] == end {
-                return all;
+                remaining -= 1;
+                if remaining == 0 {
+                    return all;
+                }
             }
             assert!(event["error"].is_null(), "{event}");
         }
@@ -555,7 +562,7 @@ async fn switching_branch_during_history_ends_the_started_node() {
     f.cmd(json!({"type":"fork_branch","sessionId":sid,"nodeId":node,"name":"分歧"}))
         .await;
     pending
-        .reply("text/event-stream", sse(json!({"content":"{}"})).as_bytes())
+        .reply("text/event-stream", extraction(json!({})).as_bytes())
         .await;
     let events = wait(&f, &g, "evolution_failed").await;
     let failed = events.last().unwrap();
@@ -606,6 +613,7 @@ async fn native_tools_and_background_extraction() {
         ("agent_tool", "roll_dice"),
         ("llm", "生成完成"),
         ("cognition", "编译器采纳 4 条"),
+        ("cognition", "史官 TokenUsage model=test "),
     ] {
         assert!(
             rows.iter().any(|row| row["category"] == category
@@ -1918,7 +1926,7 @@ async fn strict_historian_omits_mixed_evidence_and_hidden_tracker_beliefs() {
     assert!(state.to_string().contains("不可注入的信念"));
     let (url, log) = server(vec![
         sse(json!({"content":"天亮了。"})),
-        sse(json!({"content":"{}"})),
+        extraction(json!({})),
     ])
     .await;
     profile(&f, &url, "chat").await;
@@ -3129,6 +3137,13 @@ async fn chronoweave_backfill_anchors_both_speakers_and_isolates_edits() {
         .cmd(json!({"type":"backfill_chronicle","sessionId":sid,"nodeId":node["id"]}))
         .await;
     assert_eq!(meta["chronicleStatus"], "done");
+    let logs = f
+        .q(json!({"type":"list_dev_logs","category":"cognition","search":"史官抽取"}))
+        .await;
+    assert_eq!(
+        logs[0]["summary"],
+        "史官抽取 5 条 · 实体 0、事实及轨道 3、认知 0、线索 1、关系 1"
+    );
     let requests = log.await.unwrap();
     assert!(
         requests[0].contains("u1")
@@ -3200,7 +3215,7 @@ async fn chronoweave_backfill_anchors_both_speakers_and_isolates_edits() {
 async fn chronoweave_generation_cache_uses_actual_truncated_history() {
     let f = Fixture::new().await;
     let s = f
-        .cmd(json!({"type":"create_session","inlineScenario":{}}))
+        .cmd(json!({"type":"create_session","inlineScenario":{"style":{"instructions":"简洁叙事。"}}}))
         .await;
     let sid = &s["id"];
     let (url, log) = server(vec![sse(json!({"content":"收到。"}))]).await;
@@ -3310,7 +3325,7 @@ async fn chronoweave_sparse_recall_directed_edges_and_threads() {
 async fn chronoweave_hidden_triggers_and_scene_tags_never_bridge() {
     let f = Fixture::new().await;
     let s = f
-        .cmd(json!({"type":"create_session","inlineScenario":{}}))
+        .cmd(json!({"type":"create_session","inlineScenario":{"style":{"instructions":"简洁叙事。"}}}))
         .await;
     let sid = &s["id"];
     let (url, log) = server(vec![sse(json!({"content":"散场。"}))]).await;
@@ -3467,6 +3482,429 @@ fn extraction(patch: Value) -> String {
 
 fn backfill(sid: &Value, node: &Value) -> Value {
     json!({"type":"backfill_chronicle","sessionId":sid,"nodeId":node["id"]})
+}
+
+#[tokio::test]
+async fn retry_pending_user_only_suppresses_continuation_for_the_last_player_turn() {
+    let f = Fixture::new().await;
+    let s = f
+        .cmd(json!({"type":"create_session","inlineScenario":{}}))
+        .await;
+    let sid = &s["id"];
+    let (url, log) = server(vec![sse(json!({"content":"答复。"})); 3]).await;
+    profile(&f, &url, "chat").await;
+    for (append, retry) in [(true, true), (false, true), (true, false)] {
+        if append {
+            f.cmd(json!({"type":"send_message","sessionId":sid,"skipReply":true,"content":"推开窗。"})).await;
+            f.cmd(json!({"type":"commit_cognition","sessionId":sid,"patch":{"advanceMinutes":1}}))
+                .await;
+        }
+        let g = f
+            .cmd(json!({"type":"next_turn","sessionId":sid,"retryPendingUser":retry}))
+            .await;
+        wait(&f, &g, "finished").await;
+    }
+    let requests = log.await.unwrap();
+    assert!(requests[0].contains("推开窗。"));
+    assert!(!requests[0].contains("续写指引"));
+    assert!(requests[1].contains("续写指引"));
+    assert!(requests[2].contains("续写指引"));
+    assert_eq!(f.story(&s).await.as_array().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn orphan_pending_recovers_and_incomplete_historian_results_never_succeed() {
+    let f = Fixture::new().await;
+    let s = f
+        .cmd(json!({"type":"create_session","inlineScenario":{}}))
+        .await;
+    let sid = &s["id"];
+    let n = f
+        .cmd(json!({"type":"append_message","sessionId":sid,"role":"narrator","content":"风起。"}))
+        .await;
+    let db = rusqlite::Connection::open(f.dir.join("stage.sqlite")).unwrap();
+    db.execute("UPDATE story_nodes SET meta_json=json_set(meta_json,'$.chronicleStatus','pending') WHERE id=?", [n["id"].as_str().unwrap()]).unwrap();
+    assert_eq!(f.story(&s).await[0]["meta"]["chronicleStatus"], "stale");
+    assert_eq!(
+        db.query_row(
+            "SELECT meta_json->>'chronicleStatus' FROM story_nodes",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "pending"
+    );
+    let valid = r#"{"patch":{}}"#;
+    let cases = [
+        (valid, "content_filter", "provider.content_filter"),
+        (valid, "length", "generation.incomplete"),
+        (valid, "tool_calls", "generation.incomplete"),
+        (" \n ", "stop", "generation.empty"),
+        ("{}", "stop", "json.invalid"),
+        ("[{}]", "stop", "json.invalid"),
+        (r#"{"patch":[]}"#, "stop", "json.invalid"),
+        (r#"{"refusal":"无法回答"}"#, "stop", "json.invalid"),
+    ];
+    let mut replies: Vec<_> = cases
+        .iter()
+        .map(|(text, reason, _)| {
+            format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content":text},"finish_reason":reason}]})
+            )
+        })
+        .collect();
+    replies.push(extraction(json!({})));
+    let (url, log) = server(replies).await;
+    profile(&f, &url, "chat").await;
+    for (_, _, code) in cases {
+        let error = &f.request("command", backfill(sid, &n)).await["error"];
+        assert_eq!(error["code"], code);
+        let meta = &f.story(&s).await[0]["meta"];
+        assert_eq!(meta["chronicleStatus"], "failed");
+        assert_eq!(meta["chronicleError"], error["message"]);
+        assert_eq!(
+            db.query_row(
+                "SELECT chronicle_json->>'chronicleError' FROM commits ORDER BY depth DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            error["message"]
+        );
+    }
+    let meta = f.cmd(backfill(sid, &n)).await;
+    assert_eq!(meta["chronicleStatus"], "done");
+    assert_eq!(meta["facts"], 0);
+    assert!(meta["chronicleError"].is_null());
+    assert_eq!(meta, f.story(&s).await[0]["meta"]);
+    log.await.unwrap();
+}
+
+#[tokio::test]
+async fn forced_backfill_keeps_a_confirmed_manual_slot_and_skips_its_dependents() {
+    let f = Fixture::new().await;
+    let s = f
+        .cmd(json!({"type":"create_session","inlineScenario":{}}))
+        .await;
+    let sid = &s["id"];
+    f.cmd(json!({"type":"commit_cognition","sessionId":sid,"patch":{
+        "claims":[{"subjectEntityId":"我","predicate":"location","value":"故乡"}]
+    }}))
+    .await;
+    let node = f
+        .cmd(
+            json!({"type":"append_message","sessionId":sid,"role":"narrator","content":"船停了。"}),
+        )
+        .await;
+    let (url, log) = server(vec![
+        extraction(json!({"states":[{"subjectEntityId":"我","predicate":"location","value":"渡口","spanIds":["s1"]}]})),
+        extraction(json!({
+            "states":[{"id":"new","subjectEntityId":"我","predicate":"location","value":"港口","spanIds":["s1"]}],
+            "threads":[{"title":"错误位置","evidenceClaimIds":["new"]}]
+        })),
+    ]).await;
+    profile(&f, &url, "chat").await;
+    let mut request = backfill(sid, &node);
+    f.cmd(request.clone()).await;
+    let query = json!({"type":"stage_state","sessionId":sid});
+    let slot = &f.q(query.clone()).await["claims"][0]["id"];
+    f.cmd(json!({"type":"change_claim","sessionId":sid,"action":"confirm","claimId":slot}))
+        .await;
+    f.cmd(json!({"type":"commit_cognition","sessionId":sid,"patch":{
+        "claims":[{"subjectEntityId":"我","predicate":"custom","value":"后来才见到白鲸"}]
+    }}))
+    .await;
+    request["force"] = json!(true);
+    let meta = f.cmd(request).await;
+    assert_eq!(meta["facts"], 0);
+    let state = f.q(query).await;
+    assert_eq!(state["claims"][0]["id"], *slot);
+    assert_eq!(state["claims"][0]["value"], "渡口");
+    assert_eq!(state["claims"][0]["confirmed"], true);
+    assert_eq!(state["threads"], json!([]));
+    assert!(!log.await.unwrap()[1].contains("后来才见到白鲸"));
+}
+
+#[tokio::test]
+async fn forced_backfill_uses_only_threads_before_the_auto_extraction() {
+    let f = Fixture::new().await;
+    f.cmd(json!({"type":"put_app_settings","value":{"enableHistorian":true}}))
+        .await;
+    let s = f
+        .cmd(json!({"type":"create_session","inlineScenario":{},"autoExtractMemory":true}))
+        .await;
+    let sid = &s["id"];
+    let root = f
+        .cmd(json!({"type":"commit_cognition","sessionId":sid,"patch":{
+            "threads":[{"title":"等候渡船","summary":"在岸边"}]
+        }}))
+        .await;
+    let key = &root["threads"][0]["id"];
+    let (url, log) = server(vec![
+        sse(json!({"content":"雨停了。"})),
+        extraction(json!({"threads":[{"title":"虚构暗号"},{"id":key,"summary":"错误进展"}]})),
+        extraction(json!({})),
+        extraction(json!({})),
+    ])
+    .await;
+    for role in ["chat", "historian"] {
+        profile(&f, &url, role).await;
+    }
+    let g = f.cmd(json!({"type":"next_turn","sessionId":sid})).await;
+    wait(&f, &g, "node_evolved").await;
+    let query = json!({"type":"stage_state","sessionId":sid});
+    let before = f.q(query.clone()).await;
+    assert_eq!(before["threads"].as_array().unwrap().len(), 2);
+    let mut request = backfill(sid, &f.story(&s).await[0]);
+    request["force"] = json!(true);
+    for _ in 0..2 {
+        f.cmd(request.clone()).await;
+        assert_eq!(f.q(query.clone()).await["threads"], root["threads"]);
+    }
+    for retry in &log.await.unwrap()[2..] {
+        assert!(!retry.contains("虚构暗号") && !retry.contains("错误进展"));
+        assert!(retry.contains("等候渡船") && retry.contains("在岸边"));
+    }
+}
+
+#[tokio::test]
+async fn strict_manual_forget_hides_historian_thread_from_history_and_model() {
+    let f = Fixture::new().await;
+    f.cmd(json!({"type":"put_app_settings","value":{"enableAgentTools":true}}))
+        .await;
+    let s = f.cmd(json!({"type":"create_session","inlineScenario":{},"epistemicMode":"strict","enableAgentTools":true})).await;
+    let sid = &s["id"];
+    let node = f
+        .cmd(
+            json!({"type":"append_message","sessionId":sid,"role":"narrator",
+        "content":"码头起雾。密使现身。潜入北塔。密藏清册。三声暗哨。"}),
+        )
+        .await;
+    let (url, log) = server(vec![
+        extraction(json!({
+            "claims":[{"id":"key","subjectEntityId":"我","predicate":"custom","value":"接头地点","spanIds":["s2"]}],
+            "threads":[{"title":"潜入北塔","summary":"密藏清册","triggerCondition":"三声暗哨","evidenceClaimIds":["key"]}]
+        })),
+        call("recall_memory", json!({"query":"码头"})),
+        sse(json!({"content":"风停了。"})),
+    ]).await;
+    profile(&f, &url, "chat").await;
+    f.cmd(backfill(sid, &node)).await;
+    let query = json!({"type":"stage_state","sessionId":sid});
+    let before = f.q(query.clone()).await;
+    assert_eq!(before["threads"][0]["title"], "潜入北塔");
+    f.cmd(json!({"type":"change_claim","sessionId":sid,"claimId":before["claims"][0]["id"],"action":"forget"})).await;
+    assert_eq!(f.q(query).await["threads"], json!([]));
+    let g = f.cmd(json!({"type":"next_turn","sessionId":sid})).await;
+    wait(&f, &g, "finished").await;
+    let requests = log.await.unwrap();
+    for request in &requests[1..] {
+        assert!(request.contains("码头起雾"));
+        for text in ["接头地点", "密使现身", "潜入北塔", "密藏清册", "三声暗哨"]
+        {
+            assert!(!request.contains(text), "{text}");
+        }
+    }
+    let last = body(&requests[2]);
+    let tool = last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    let result: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["story"][0]["snippet"], "码头起雾。");
+}
+
+#[tokio::test]
+async fn repeated_manual_extraction_does_not_hide_prose_matching_a_public_thread() {
+    let f = Fixture::new().await;
+    let s = f
+        .cmd(json!({"type":"create_session","inlineScenario":{},"epistemicMode":"strict"}))
+        .await;
+    let sid = &s["id"];
+    let node = f.cmd(json!({"type":"append_message","sessionId":sid,"role":"narrator","content":"找回铜铃。守住密道。暗门已开。"})).await;
+    let public = json!({
+        "entities":[{"name":"铜铃","kind":"item","description":"黄铜","aliases":["小铃"]}],
+        "threads":[{"title":"找回铜铃"}]
+    });
+    let mut first = public.clone();
+    first["claims"] = json!([{"id":"key","subjectEntityId":"我","predicate":"secret","value":"守卫在门口","spanIds":["s3"]}]);
+    first["threads"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"title":"守住密道","evidenceClaimIds":["key"]}));
+    let (url, log) = server(vec![
+        extraction(first),
+        extraction(public.clone()),
+        extraction(json!({})),
+        extraction(public),
+    ])
+    .await;
+    profile(&f, &url, "chat").await;
+    let mut request = backfill(sid, &node);
+    for expected in [1, 1, 0, 1] {
+        let meta = f.cmd(request.clone()).await;
+        assert_eq!(meta["chronicleStatus"], "done");
+        let state = f.q(json!({"type":"stage_state","sessionId":sid})).await;
+        assert_eq!(state["threads"].as_array().unwrap().len(), expected);
+        assert_eq!(state["entities"].as_array().unwrap().len(), 2);
+        if expected == 1 {
+            assert_eq!(state["entities"][1]["description"], "黄铜");
+            assert_eq!(state["entities"][1]["aliases"], json!(["小铃"]));
+        }
+        request["force"] = json!(true);
+    }
+    let requests = log.await.unwrap();
+    assert!(requests.iter().all(|r| r.contains("找回铜铃。")));
+    assert!(requests[0].contains("守住密道"));
+    for request in &requests[1..] {
+        assert!(!request.contains("守住密道") && !request.contains("暗门已开"));
+    }
+}
+
+#[tokio::test]
+async fn force_replaces_only_this_turn_and_keeps_the_last_success_on_failure() {
+    let f = Fixture::new().await;
+    f.cmd(json!({"type":"put_app_settings","value":{"enableHistorian":true}}))
+        .await;
+    let s = f.cmd(json!({"type":"create_session","inlineScenario":{"cast":[{"name":"阿岚","aliases":["岚"]}]}})).await;
+    let sid = &s["id"];
+    let root = f
+        .cmd(json!({"type":"commit_cognition","sessionId":sid,"patch":{
+            "entities":[{"name":"阿岚","description":"预设"}],
+            "claims":[{"id":"a","subjectEntityId":"我","predicate":"custom","value":"启程"},
+                {"id":"b","subjectEntityId":"我","predicate":"custom","value":"到港"}],
+            "edges":[{"fromClaimId":"a","toClaimId":"b","kind":"enables"}]
+        }}))
+        .await;
+    let edge = &root["edges"][0]["id"];
+    let original = extraction(json!({
+        "entities":[{"name":"阿岚","aliases":["旧称"],"description":"旧描述"},
+                    {"id":"x","kind":"person","name":"小海","aliases":["旧名"],"description":"灰衣"}],
+        "events":[{"id":"x1","subjectEntityId":"x","value":"靠岸","spanIds":["s1"]},
+                  {"id":"x2","subjectEntityId":"阿岚","value":"收帆","spanIds":["s2"]}],
+        "invalidateEdgeIds":[edge],
+        "threads":[{"title":"无后续"},{"title":"待推进","evidenceClaimIds":["x1"]}]
+    }));
+    let replacement = extraction(json!({
+        "entities":[{"name":"阿岚","aliases":["新称"],"description":"新描述"},
+                    {"kind":"person","name":"小海","aliases":["新名"],"description":"白衣"}],
+        "threads":[{"title":"新线索"}]
+    }));
+    let (url, log) = server(vec![
+        sse(json!({"content":"小海靠岸。阿岚收帆。"})),
+        original,
+        replacement.clone(),
+        extraction(json!({"events":[{"subjectEntityId":"我","value":"错引","spanIds":["s9"]}]})),
+        replacement,
+    ])
+    .await;
+    profile(&f, &url, "chat").await;
+    profile(&f, &url, "historian").await;
+    let g = f.cmd(json!({"type":"next_turn","sessionId":sid})).await;
+    wait(&f, &g, "node_evolved").await;
+    let node = &f.story(&s).await[0];
+    let query = json!({"type":"stage_state","sessionId":sid});
+    let initial = f.q(query.clone()).await;
+    assert_eq!(initial["edges"], json!([]));
+    let person = &initial["entities"][2]["id"];
+    let progress = &initial["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["title"] == "待推进")
+        .unwrap()["id"];
+    let proof = &initial["claims"][2]["id"];
+    let confirmed = &initial["claims"][3]["id"];
+    f.cmd(json!({"type":"change_claim","sessionId":sid,"claimId":confirmed,"action":"confirm"}))
+        .await;
+    f.cmd(json!({"type":"commit_cognition","sessionId":sid,"patch":{
+        "entities":[{"id":person,"description":"人工补充","aliases":["船主"]}],
+        "threads":[{"id":progress,"summary":"已经推进"}],
+        "claims":[{"subjectEntityId":person,"predicate":"custom","value":"后来登船"}]
+    }}))
+    .await;
+    let mark = f
+        .cmd(json!({"type":"create_bookmark","sessionId":sid,"name":"原始批次"}))
+        .await;
+    let before = f.q(query.clone()).await;
+    let mut force = backfill(sid, node);
+    assert_eq!(
+        f.request("command", force.clone()).await["error"]["code"],
+        "input.invalid"
+    );
+    force["force"] = json!(true);
+    let db = rusqlite::Connection::open(f.dir.join("stage.sqlite")).unwrap();
+    let original_summary = || {
+        db.query_row(
+            "SELECT chronicle_json FROM commits WHERE id=?",
+            [node["commitId"].as_str().unwrap()],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let summary = original_summary();
+    for i in 0..2 {
+        let meta = f.cmd(force.clone()).await;
+        assert_eq!(meta["chronicleStatus"], "done");
+        assert!(meta["chronicleError"].is_null());
+        assert_eq!(meta, f.story(&s).await[0]["meta"]);
+        let state = f.q(query.clone()).await;
+        assert_eq!(state["entities"].as_array().unwrap().len(), 3);
+        let actor = &state["entities"][0];
+        assert_eq!(actor["aliases"], json!(["岚", "新称"]));
+        assert_eq!(actor["description"], "预设\n新描述");
+        let sailor = &state["entities"][2];
+        assert_eq!(sailor["id"], *person);
+        assert_eq!(sailor["aliases"], json!(["船主", "新名"]));
+        assert_eq!(sailor["description"], "人工补充\n白衣");
+        assert_eq!(state["edges"][0]["id"], *edge);
+        assert_eq!(state["claims"][2]["id"], *proof);
+        assert_eq!(state["claims"][3]["id"], *confirmed);
+        assert_eq!(state["claims"][3]["confirmed"], true);
+        assert_eq!(state["claims"][4]["subjectEntityId"], *person);
+        let threads = state["threads"].as_array().unwrap();
+        assert_eq!(threads.len(), 2);
+        assert!(threads.iter().any(|t| t["title"] == "新线索"));
+        assert!(threads.iter().any(|t| t["id"] == *progress
+            && t["summary"] == "已经推进"
+            && t["firstDepth"] == node["depth"]));
+        assert_eq!(original_summary(), summary);
+        assert_eq!(
+            db.query_row(
+                "SELECT kind FROM commits ORDER BY depth DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "memory"
+        );
+        if i == 0 {
+            let failed = f.request("command", force.clone()).await;
+            assert_eq!(failed["error"]["code"], "input.invalid");
+            let after = &f.story(&s).await[0]["meta"];
+            assert_eq!(after["chronicleStatus"], "done");
+            assert_eq!(after["chronicleError"], failed["error"]["message"]);
+            assert_eq!(after["threads"], meta["threads"]);
+            let preserved = f.q(query.clone()).await;
+            for key in [
+                "entities",
+                "claims",
+                "threads",
+                "knowledge",
+                "edges",
+                "clock",
+            ] {
+                assert_eq!(preserved[key], state[key], "{key}");
+            }
+        }
+    }
+    log.await.unwrap();
+    f.cmd(json!({"type":"restore_bookmark","refId":mark["id"]}))
+        .await;
+    assert_eq!(f.q(query).await, before);
 }
 
 #[tokio::test]
@@ -4162,7 +4600,7 @@ async fn belief_latest_attitude_and_second_order_do_not_grant_witness_access() {
 async fn belief_mixed_turn_clips_before_history_bridge_and_prompt() {
     let f = Fixture::new().await;
     let s = f
-        .cmd(json!({"type":"create_session","inlineScenario":{}}))
+        .cmd(json!({"type":"create_session","inlineScenario":{"style":{"instructions":"简洁叙事。"}}}))
         .await;
     let sid = &s["id"];
     let (url, requests) = server(vec![sse(json!({"content":"散场。"}))]).await;
@@ -4616,3 +5054,5 @@ async fn belief_historian_reextract_keeps_public_paired_input_spans() {
 
 #[path = "world/director.rs"]
 mod director;
+#[path = "world/reply_variants.rs"]
+mod reply_variants;

@@ -34,6 +34,7 @@ class _FinishReasonTestGateway extends DemoVelariaGateway {
     String sessionId, {
     String? directorPreviewId,
     DirectorBriefPatch? directorBriefOverride,
+    bool retryPendingUser = false,
     StageStreamCallback? onStream,
   }) async {
     nextTurnCalls += 1;
@@ -41,6 +42,7 @@ class _FinishReasonTestGateway extends DemoVelariaGateway {
       sessionId,
       directorPreviewId: directorPreviewId,
       directorBriefOverride: directorBriefOverride,
+      retryPendingUser: retryPendingUser,
       onStream: onStream,
     );
   }
@@ -137,6 +139,10 @@ void main() {
       await tester.tap(find.byKey(const Key('vela_style_block_toggle_blk_pov')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('vela_style_block_up_blk_pov')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const Key('vela_style_block_up_blk_pov')),
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('vela_style_block_up_blk_pov')));
       await tester.pumpAndSettle();

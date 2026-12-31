@@ -281,8 +281,8 @@ class _StyleEditorState extends State<_StyleEditor> {
   late final TextEditingController _groupCtrl;
   late final TextEditingController _summaryCtrl;
   late final TextEditingController _instructionsCtrl;
+  late List<StyleAxisVm> _axes;
   late List<StyleBlockVm> _blocks;
-  late StyleControlsVm _controls = widget.style.controls;
   late bool _isDefault = widget.style.isDefault;
   bool _busy = false;
   String? _error;
@@ -300,7 +300,18 @@ class _StyleEditorState extends State<_StyleEditor> {
     _groupCtrl.text,
     _summaryCtrl.text,
     _instructionsCtrl.text,
-    _controls.toJson(),
+    <List<Object?>>[
+      for (final a in _axes)
+        <Object?>[
+          a.id,
+          a.label,
+          a.selected,
+          <List<Object?>>[
+            for (final o in a.options)
+              <Object?>[o.id, o.label, o.content, o.anchor],
+          ],
+        ],
+    ],
     <List<Object?>>[
       for (final b in _blocks) <Object?>[b.id, b.title, b.content, b.enabled],
     ],
@@ -328,6 +339,7 @@ class _StyleEditorState extends State<_StyleEditor> {
     _groupCtrl = TextEditingController(text: widget.style.group);
     _summaryCtrl = TextEditingController(text: widget.style.summary);
     _instructionsCtrl = TextEditingController(text: widget.style.instructions);
+    _axes = List<StyleAxisVm>.from(widget.style.axes);
     _blocks = List<StyleBlockVm>.from(widget.style.blocks);
     _dirty.bindSnapshot(_currentSnapshot);
 
@@ -360,8 +372,8 @@ class _StyleEditorState extends State<_StyleEditor> {
     _groupCtrl.text = style.group;
     _summaryCtrl.text = style.summary;
     _instructionsCtrl.text = style.instructions;
+    _axes = List<StyleAxisVm>.from(style.axes);
     _blocks = List.of(style.blocks);
-    _controls = style.controls;
     _isDefault = style.isDefault;
     _externalUpdate = false;
     _error = null;
@@ -382,7 +394,7 @@ class _StyleEditorState extends State<_StyleEditor> {
 
   StyleVm _buildDraft() {
     return widget.style.copyWith(
-      controls: _controls,
+      axes: List<StyleAxisVm>.unmodifiable(_axes),
       isDefault: _isDefault,
       name: _nameCtrl.text.trim(),
       group: _groupCtrl.text.trim(),
@@ -486,7 +498,9 @@ class _StyleEditorState extends State<_StyleEditor> {
   Widget build(BuildContext context) {
     final palette = AtelierPalette.of(context);
     final enabledCount = _blocks.where((b) => b.enabled).length;
-    final previewText = _buildDraft().renderPreview();
+    final draft = _buildDraft();
+    final previewText = draft.renderPreview();
+    final tailAnchorText = draft.renderTailAnchorPreview();
 
     return ListView(
       padding: const EdgeInsets.all(20),
@@ -605,13 +619,10 @@ class _StyleEditorState extends State<_StyleEditor> {
                 ),
               ),
               const SizedBox(height: 18),
-              const VelaSectionTitle(title: '本轮控制轴', icon: Icons.tune),
-              Text(
-                '放于尾部短锚点，调节不破缓存',
-                style: VelaTypography.ui(fontSize: 12, color: palette.mutedInk),
+              StyleAxesManager(
+                axes: _axes,
+                onChanged: (next) => setState(() => _axes = next),
               ),
-              const SizedBox(height: 14),
-              StyleAxes(_controls, (v) => setState(() => _controls = v)),
               const SizedBox(height: 18),
               // 规则模块区域
               Column(
@@ -644,7 +655,7 @@ class _StyleEditorState extends State<_StyleEditor> {
                     Padding(
                       padding: const EdgeInsets.only(bottom: 10),
                       child: Text(
-                        '规则较长，建议保留「创作取舍总纲」减少规则冲突',
+                        '启用规则较长，建议只保留当前题材最需要的开关',
                         style: VelaTypography.ui(
                           fontSize: 12,
                           color: palette.mutedInk,
@@ -657,8 +668,11 @@ class _StyleEditorState extends State<_StyleEditor> {
                     children: [
                       StyleAssembleButton(
                         library: widget.libraryController,
-                        style: _buildDraft(),
-                        onAdd: (items) => setState(() => _blocks.addAll(items)),
+                        style: draft,
+                        onAdd: (picked) => setState(() {
+                          _axes.addAll(picked.axes);
+                          _blocks.addAll(picked.blocks);
+                        }),
                       ),
                       VelaPillButton(
                         key: const Key('vela_style_block_add'),
@@ -836,13 +850,16 @@ class _StyleEditorState extends State<_StyleEditor> {
                       ),
                     ),
                     const SizedBox(height: 14),
-                    const VelaSectionTitle(title: '尾部短锚点（≤120 字）'),
+                    const VelaSectionTitle(title: '尾部短锚点（≤160 字）'),
                     SelectableText(
-                      _buildDraft().renderTailAnchorPreview(),
+                      tailAnchorText.isEmpty ? '当前无尾部短锚点' : tailAnchorText,
+                      key: const Key('vela_style_tail_anchor_body'),
                       style: VelaTypography.ui(
                         fontSize: 12.5,
                         height: 1.65,
-                        color: palette.ink,
+                        color: tailAnchorText.isEmpty
+                            ? palette.mutedInk
+                            : palette.ink,
                       ),
                     ),
                   ],

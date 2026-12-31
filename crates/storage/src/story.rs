@@ -463,23 +463,65 @@ pub(crate) fn same_generation_style(a: &Session, b: &Session) -> bool {
     a.style_id == b.style_id
         && match (active_style(a), active_style(b)) {
             (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.render() == b.render()
-                    && (
-                        a.controls.pov,
-                        a.controls.pace,
-                        a.controls.length,
-                        a.controls.agency,
-                    ) == (
-                        b.controls.pov,
-                        b.controls.pace,
-                        b.controls.length,
-                        b.controls.agency,
-                    )
+            (Some(style_a), Some(style_b)) => {
+                style_a.render() == style_b.render()
+                    && style_a.render_tail_anchor(|t| names(a, t))
+                        == style_b.render_tail_anchor(|t| names(b, t))
+                    && style_a.effective_pace() == style_b.effective_pace()
+                    && style_a.effective_length() == style_b.effective_length()
             }
             _ => false,
         }
 }
+#[test]
+fn generation_compares_only_active_rules_anchors_and_director_settings() {
+    let mut style = style_catalog().recipes.remove(0);
+    for axis in &mut style.axes {
+        for option in &mut axis.options {
+            option.content.clear();
+            option.anchor.clear();
+        }
+    }
+    let original = Session {
+        style_override: Some(style),
+        ..Default::default()
+    };
+    let changed = |edit: fn(&mut [StyleAxis])| {
+        let mut other = original.clone();
+        edit(&mut other.style_override.as_mut().unwrap().axes);
+        !same_generation_style(&original, &other)
+    };
+    assert!(changed(|a| a[1].selected = "slow".into()));
+    assert!(changed(|a| a[2].selected = "medium".into()));
+    assert!(changed(|a| a[0].options[0].content = "正文".into()));
+    assert!(changed(|a| a[0].options[0].anchor = "尾锚".into()));
+    assert!(!changed(|a| a[0].options[1].content = "未选中".into()));
+    assert!(!changed(|a| a[0].label = "显示名称".into()));
+}
+
+#[test]
+fn generation_compares_anchors_that_fit_after_name_expansion() {
+    let first = "{{user}}".repeat(STYLE_TAIL_ANCHOR_MAX_CHARS / "{{user}}".len());
+    let session = |second: &str| Session {
+        player_name: "我".into(),
+        style_override: Some(
+            serde_json::from_value(serde_json::json!({"axes":[
+                {"selected":"a","options":[{"id":"a","anchor":first}]},
+                {"selected":"b","options":[{"id":"b","anchor":second}]}
+            ]}))
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    let a = session("慢写");
+    let b = session("快写");
+    assert_eq!(
+        active_style(&a).unwrap().tail_anchor(),
+        active_style(&b).unwrap().tail_anchor()
+    );
+    assert!(!same_generation_style(&a, &b));
+}
+
 /// Check the branch again after an asynchronous credential read or model call.
 pub fn current_reply(
     c: &Connection,
@@ -531,9 +573,9 @@ pub(crate) fn move_head(c: &Connection, s: &Session, commit: &str) -> Result<()>
     )?;
     Ok(())
 }
-pub(crate) const PATH: &str = "WITH RECURSIVE path(id,parent,depth) AS (
-    SELECT id,parent_commit_id,depth FROM commits WHERE id=?1
-    UNION ALL SELECT x.id,x.parent_commit_id,x.depth FROM commits x JOIN path p ON x.id=p.parent) ";
+pub(crate) const PATH: &str = "WITH RECURSIVE path(id,parent,depth,is_opening) AS (
+    SELECT id,parent_commit_id,depth,kind='opening' FROM commits WHERE id=?1
+    UNION ALL SELECT x.id,x.parent_commit_id,x.depth,x.kind='opening' FROM commits x JOIN path p ON x.id=p.parent) ";
 fn role(raw: &str) -> StoryRole {
     match raw {
         "character" => StoryRole::Character,
@@ -554,6 +596,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<StoryNode> {
         model_name: r.get(8)?,
         created_at: r.get(9)?,
         depth: r.get(12)?,
+        is_opening: r.get(13)?,
         meta: serde_json::from_value(r.get(11)?).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
         })?,
@@ -583,21 +626,30 @@ pub fn page(c: &Connection, sid: &str, p: Page) -> Result<Vec<StoryNode>> {
     let session = get(c, sid)?;
     let root = head(c, &session)?;
     let mut stmt = c.prepare_cached(&format!(
-        "{PATH} SELECT n.*,p.depth FROM path p JOIN story_nodes n ON n.commit_id=p.id
+        "{PATH} SELECT n.*,p.depth,p.is_opening FROM path p JOIN story_nodes n ON n.commit_id=p.id
          ORDER BY p.depth LIMIT ?2 OFFSET ?3"
     ))?;
     let mut nodes = stmt
         .query_map(params![root, p.size(), p.offset], row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for n in &mut nodes {
+    project_story(c, &session, &root, &mut nodes)?;
+    Ok(nodes)
+}
+
+fn project_story(
+    c: &Connection,
+    session: &Session,
+    root: &str,
+    nodes: &mut [StoryNode],
+) -> Result<()> {
+    for n in nodes.iter_mut() {
         if n.meta.chronicle_status.as_deref() == Some("pending")
-            && (n.commit_id != root || shared(c, &session, n)?)
+            && (n.commit_id != root || shared(c, session, n)?)
         {
             n.meta.chronicle_status = Some("stale".into());
         }
     }
-    project_meta(c, &session, &root, &mut nodes)?;
-    Ok(nodes)
+    project_meta(c, session, root, nodes)
 }
 fn commit(
     c: &Connection,
@@ -612,11 +664,11 @@ fn commit(
     n.id = id();
     n.commit_id = id();
     n.created_at = now();
-    n.depth = c.query_row(
+    (n.depth, n.is_opening) = c.query_row(
         "INSERT INTO commits SELECT ?1,session_id,id,depth+1,world_time_json,?2,?3,NULL,NULL
-         FROM commits WHERE id=?4 AND session_id=?5 RETURNING depth",
+         FROM commits WHERE id=?4 AND session_id=?5 RETURNING depth,kind='opening' AS is_opening",
         params![n.commit_id, kind, n.created_at, parent, s.id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let role = match n.role {
         StoryRole::User => "user",
@@ -771,6 +823,7 @@ fn message(
     Ok(StoryNode {
         id: String::new(),
         commit_id: String::new(),
+        is_opening: false,
         session_id: s.id.clone(),
         depth: 0,
         role,
@@ -786,11 +839,11 @@ fn message(
 pub fn on_path(c: &Connection, s: &Session, nid: &str) -> Result<(StoryNode, String)> {
     Ok(c.query_row(
         &format!(
-            "{PATH} SELECT n.*,p.depth,p.parent FROM path p
+            "{PATH} SELECT n.*,p.depth,p.is_opening,p.parent FROM path p
                   JOIN story_nodes n ON n.commit_id=p.id WHERE n.id=?2"
         ),
         params![head(c, s)?, nid],
-        |r| Ok((row(r)?, r.get(13)?)),
+        |r| Ok((row(r)?, r.get(14)?)),
     )?)
 }
 /// Copy the shared segment only. The first private descendant can be relinked
@@ -825,7 +878,7 @@ fn detach(c: &Connection, s: &Session, node: &StoryNode, parent: &str) -> Result
         c.execute("INSERT INTO commits SELECT ?,session_id,?,depth,world_time_json,kind,created_at,chronicle_json,director_json FROM commits WHERE id=?",params![next,parent,original])?;
         c.execute("INSERT INTO commit_plugin_kv SELECT ?,plugin_id,key,value_json FROM commit_plugin_kv WHERE commit_id=?",params![next,original])?;
         c.execute("INSERT INTO world_origins VALUES(?1,coalesce((SELECT origin_id FROM world_origins WHERE commit_id=?2),?2))",params![next,original])?;
-        let source = c.query_row("SELECT n.*,x.depth FROM story_nodes n JOIN commits x ON x.id=n.commit_id WHERE x.id=?", [&original],row).optional()?;
+        let source = c.query_row("SELECT n.*,x.depth,x.kind='opening' AS is_opening FROM story_nodes n JOIN commits x ON x.id=n.commit_id WHERE x.id=?", [&original],row).optional()?;
         if let Some(mut copy) = source {
             let old_id = std::mem::replace(&mut copy.id, id());
             copy.commit_id = next.clone();
@@ -855,6 +908,9 @@ pub fn edit(c: &Connection, s: &Session, nid: &str, content: String) -> Result<S
         return Err(invalid("请填写正文。"));
     }
     let mut n = detach(c, s, &node, &parent)?;
+    if n.id != node.id {
+        dismiss_reply(c, s, &node)?;
+    }
     n.content = content;
     n.thinking = None;
     n.model_name = None;
@@ -900,7 +956,8 @@ pub fn edit(c: &Connection, s: &Session, nid: &str, content: String) -> Result<S
     Ok(n)
 }
 pub fn delete_from_node(c: &Connection, s: &Session, nid: &str) -> Result<()> {
-    let (_, parent) = on_path(c, s, nid)?;
+    let (node, parent) = on_path(c, s, nid)?;
+    dismiss_reply(c, s, &node)?;
     // A rewind followed by a script revision or a new message is no longer
     // an ancestor of the peer's discarded tail. Remember that exact head.
     c.execute(
@@ -909,18 +966,129 @@ pub fn delete_from_node(c: &Connection, s: &Session, nid: &str) -> Result<()> {
     )?;
     move_head(c, s, &parent)
 }
+// Dismiss only the shortcut on this branch. The original can still be read
+// through a bookmark, another branch, or the world origin of an edited copy.
+fn dismiss_reply(c: &Connection, s: &Session, node: &StoryNode) -> Result<()> {
+    if node.model_name.is_some() && node.role != StoryRole::User {
+        let key = format!("{}/{}", s.active_branch_ref_id, node.commit_id);
+        sync::deleted(c, "reply_variant", &key, node.created_at)?;
+    }
+    Ok(())
+}
+
+fn last_reply(c: &Connection, root: &str) -> Result<Option<(String, String)>> {
+    Ok(c.query_row(
+        &format!(
+            "{PATH} SELECT id,parent FROM (
+            SELECT n.id,p.parent,n.role,x.kind FROM path p
+            CROSS JOIN story_nodes n ON n.commit_id=p.id CROSS JOIN commits x ON x.id=p.id
+            LIMIT 1
+        ) WHERE role IN ('character','narrator') AND kind<>'opening'"
+        ),
+        [root],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?)
+}
+
 pub fn reply_parent(c: &Connection, s: &Session) -> Result<String> {
-    let parent = c
+    last_reply(c, &head(c, s)?)?
+        .map(|(_, parent)| parent)
+        .ok_or_else(|| invalid("末楼不是模型回复。"))
+}
+
+fn reply_preview(content: &str) -> String {
+    content
+        .split_whitespace()
+        .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+        .take(80)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+// Only a path to a branch or bookmark can keep a continuation alive.
+// Require the current reply to pass the same filter as every destination.
+const REPLY_VARIANTS: &str = "
+  WITH eligible AS (
+    SELECT n.id AS node_id,x.id,x.depth,x.created_at,x.kind='opening' AS is_opening
+    FROM commits x CROSS JOIN story_nodes n ON n.commit_id=x.id
+    WHERE x.parent_commit_id=?1 AND x.session_id=?2 AND n.session_id=?2
+      AND x.kind='message' AND n.role IN ('character','narrator')
+      AND n.model_name IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM world_origins WHERE commit_id=x.id)
+      AND NOT EXISTS (SELECT 1 FROM sync_tombstones WHERE kind='reply_variant' AND id=?4||'/'||x.id)
+      AND NOT EXISTS (
+        WITH RECURSIVE children(id,continued) AS (
+          SELECT id,kind='message' FROM commits WHERE parent_commit_id=x.id
+          UNION ALL SELECT c.id,p.continued OR c.kind='message'
+          FROM children p JOIN commits c ON c.parent_commit_id=p.id
+        ) SELECT 1 FROM children p JOIN refs r ON r.head_commit_id=p.id WHERE p.continued
+      )
+  ), variants AS (
+    SELECT * FROM eligible WHERE ?3 IN (SELECT node_id FROM eligible)
+  )";
+
+pub fn reply_variants(c: &Connection, s: &Session) -> Result<ReplyVariants> {
+    let Some((active, parent)) = last_reply(c, &head(c, s)?)? else {
+        return Ok(ReplyVariants::default());
+    };
+    let mut stmt = c.prepare_cached(&format!(
+        "{REPLY_VARIANTS}
+         SELECT n.id,x.id,x.created_at,n.model_name,n.content,n.meta_json->'finishReason'
+         FROM variants x JOIN story_nodes n ON n.id=x.node_id ORDER BY x.created_at,x.id"
+    ))?;
+    let mut rows = stmt.query(params![parent, s.id, active, s.active_branch_ref_id])?;
+    let mut result = ReplyVariants::default();
+    while let Some(r) = rows.next()? {
+        let node_id: String = r.get(0)?;
+        if node_id == active {
+            result.active_index = result.variants.len() as u32;
+        }
+        result.variants.push(ReplyVariant {
+            node_id,
+            commit_id: r.get(1)?,
+            created_at: r.get(2)?,
+            model_name: r.get(3)?,
+            preview: reply_preview(&r.get::<_, String>(4)?),
+            finish_reason: serde_json::from_value(
+                r.get::<_, Option<Value>>(5)?.unwrap_or_default(),
+            )?,
+        });
+    }
+    if !result.variants.is_empty() {
+        result.parent_commit_id = Some(parent);
+        result.active_node_id = Some(active);
+    }
+    Ok(result)
+}
+
+pub fn select_reply_variant(c: &Connection, s: &Session, nid: &str) -> Result<(StoryNode, bool)> {
+    let root = head(c, s)?;
+    let (active, parent) = last_reply(c, &root)?.ok_or_else(|| invalid("末楼不是模型回复。"))?;
+    let mut node = c
         .query_row(
-            &format!("{PATH} SELECT parent FROM (SELECT p.parent,n.role,x.kind FROM path p JOIN commits x ON x.id=p.id
-             JOIN story_nodes n ON n.commit_id=p.id ORDER BY p.depth DESC LIMIT 1)
-             WHERE role IN ('character','narrator') AND kind<>'opening'"),
-            [head(c,s)?],
-            |r| r.get::<_, String>(0),
+            &format!(
+                "{REPLY_VARIANTS}
+                 SELECT n.*,x.depth,x.is_opening FROM variants x JOIN story_nodes n ON n.id=x.node_id WHERE n.id=?5"
+            ),
+            params![parent, s.id, active, s.active_branch_ref_id, nid],
+            row,
         )
         .optional()?
-        .ok_or_else(|| invalid("末楼不是模型回复。"))?;
-    Ok(parent)
+        .ok_or_else(|| invalid("请选择当前末楼的有效回复候选。"))?;
+    // Deliberately land on the reply itself, even if a later revision was visible.
+    let changed = root != node.commit_id;
+    if changed {
+        move_head(c, s, &node.commit_id)?;
+        c.execute(
+            "UPDATE sessions SET edit_version=edit_version+1 WHERE id=?",
+            [&s.id],
+        )?;
+    }
+    let commit = node.commit_id.clone();
+    project_story(c, s, &commit, std::slice::from_mut(&mut node))?;
+    Ok((node, changed))
 }
 
 pub fn recent_visible(
@@ -961,7 +1129,7 @@ pub struct HistoryTurn {
 pub enum PromptInput<'a> {
     None,
     New(&'a str),
-    Regenerate,
+    Existing,
 }
 
 pub struct History {
@@ -1054,7 +1222,7 @@ pub fn prompt(
         let fresh = matches!(current_input, PromptInput::New(key) if key == id);
         if first
             && speaker == StoryRole::User
-            && (fresh || matches!(current_input, PromptInput::Regenerate))
+            && (fresh || matches!(current_input, PromptInput::Existing))
         {
             input_node_id = Some(id.clone());
         }
@@ -1242,10 +1410,18 @@ pub(super) fn shared_commit(c: &Connection, s: &Session, commit: &str) -> Result
     )?)
 }
 
+pub fn last_is_user(c: &Connection, head: &str) -> Result<bool> {
+    Ok(c.query_row(
+        &format!("{PATH} SELECT n.role='user' FROM path p JOIN story_nodes n ON n.commit_id=p.id ORDER BY p.depth DESC LIMIT 1"),
+        [head],
+        |r| r.get(0),
+    ).optional()?.unwrap_or(false))
+}
+
 pub fn latest(c: &Connection, s: &Session, nid: Option<&str>) -> Result<StoryNode> {
     Ok(c.query_row(
         &format!(
-            "{PATH} SELECT n.*,p.depth FROM path p JOIN story_nodes n ON n.commit_id=p.id
+            "{PATH} SELECT n.*,p.depth,p.is_opening FROM path p JOIN story_nodes n ON n.commit_id=p.id
         WHERE (?2 IS NULL OR n.id=?2) ORDER BY p.depth DESC LIMIT 1"
         ),
         params![head(c, s)?, nid],
@@ -1277,6 +1453,209 @@ pub fn context_messages(
 
 /// Pair only the preceding turn. ChronicleSource filters its numbered spans.
 pub fn paired_input(c: &Connection, state: &WorldState) -> Result<Option<StoryNode>> {
-    let node=c.query_row(&format!("{PATH} SELECT n.*,p.depth FROM path p JOIN story_nodes n ON n.commit_id=p.id WHERE p.id<>?1 ORDER BY p.depth DESC LIMIT 1"),[&state.head_commit_id],row).optional()?;
+    let node=c.query_row(&format!("{PATH} SELECT n.*,p.depth,p.is_opening FROM path p JOIN story_nodes n ON n.commit_id=p.id WHERE p.id<>?1 ORDER BY p.depth DESC LIMIT 1"),[&state.head_commit_id],row).optional()?;
     Ok(node.filter(|n| n.role == StoryRole::User))
+}
+
+#[cfg(test)]
+mod reply_variant_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn database() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(include_str!("schema.sql")).unwrap();
+        c
+    }
+
+    fn session(c: &Connection) -> Session {
+        create(
+            c,
+            serde_json::from_value(json!({"type":"create_session","inlineScenario":{}})).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn generate(c: &Connection, s: &Session, parent: &str, text: &str) -> StoryNode {
+        reply(c, s, parent, text.into(), None, "model".into()).unwrap()
+    }
+
+    fn check(c: &Connection, s: &Session, active: &StoryNode, excluded: &[&StoryNode]) {
+        let result = reply_variants(c, s).unwrap();
+        assert_eq!(result.active_node_id.as_ref(), Some(&active.id));
+        assert_eq!(result.variants.len(), 1, "{result:?}");
+        assert_eq!(result.variants[0].node_id, active.id);
+        for node in excluded {
+            assert_eq!(
+                select_reply_variant(c, s, &node.id).unwrap_err().0.code,
+                "input.invalid"
+            );
+        }
+    }
+
+    fn unavailable(c: &Connection, s: &Session, sibling: &StoryNode) {
+        let before = head(c, s).unwrap();
+        let result = reply_variants(c, s).unwrap();
+        assert!(result.active_node_id.is_none() && result.variants.is_empty());
+        assert_eq!(
+            select_reply_variant(c, s, &sibling.id).unwrap_err().0.code,
+            "input.invalid"
+        );
+        assert_eq!(head(c, s).unwrap(), before);
+    }
+
+    #[test]
+    fn last_reply_filters_manual_edits_and_continuations_across_revisions() {
+        let c = database();
+        let s = session(&c);
+        assert!(reply_variants(&c, &s).unwrap().variants.is_empty());
+        let parent = head(&c, &s).unwrap();
+        let manual = append(&c, &s, StoryRole::Narrator, "手写".into(), None, None).unwrap();
+        unavailable(&c, &s, &manual);
+        let original = generate(&c, &s, &parent, "原文");
+        let saved = bookmark(&c, &s, "原文".into(), String::new()).unwrap();
+        let copy = edit(&c, &s, &original.id, "改写".into()).unwrap();
+        assert_ne!(copy.id, original.id);
+        unavailable(&c, &s, &original);
+        let next = generate(&c, &s, &parent, "继续");
+        check(&c, &s, &next, &[&copy, &original, &manual]);
+        cognition::revision(&c, &s).unwrap();
+        assert_eq!(reply_parent(&c, &s).unwrap(), parent);
+        check(&c, &s, &next, &[]);
+        let user = append(&c, &s, StoryRole::User, "下一轮".into(), None, None).unwrap();
+        assert!(reply_variants(&c, &s).unwrap().variants.is_empty());
+        assert!(select_reply_variant(&c, &s, &next.id).is_err());
+        cognition::revision(&c, &s).unwrap();
+        bookmark(&c, &s, "保留后续".into(), String::new()).unwrap();
+        delete_from_node(&c, &s, &user.id).unwrap();
+        unavailable(&c, &s, &next);
+        let fresh = generate(&c, &s, &parent, "新稿");
+        check(&c, &s, &fresh, &[&next, &user, &copy, &original, &manual]);
+        let edited = edit(&c, &s, &fresh.id, "微调".into()).unwrap();
+        assert_eq!(edited.id, fresh.id);
+        unavailable(&c, &s, &next);
+        let other = restore(&c, &saved.id).unwrap();
+        check(&c, &other, &original, &[&copy, &edited, &next]);
+    }
+
+    #[test]
+    fn referenced_continuation_excludes_both_active_and_inactive_fork_roots() {
+        let c = database();
+        let s = session(&c);
+        let parent = head(&c, &s).unwrap();
+        let a = generate(&c, &s, &parent, "甲");
+        let saved = bookmark(&c, &s, "甲".into(), String::new()).unwrap();
+        let b = generate(&c, &s, &parent, "乙");
+        let user = append(&c, &s, StoryRole::User, "后续".into(), None, None).unwrap();
+        let other = restore(&c, &saved.id).unwrap();
+        check(&c, &other, &a, &[&b]);
+        let s = switch(&c, other, s.active_branch_ref_id).unwrap();
+        let held = bookmark(&c, &s, "乙后续".into(), String::new()).unwrap();
+        delete_from_node(&c, &s, &user.id).unwrap();
+        unavailable(&c, &s, &a);
+        delete(&c, &held.id, true, &[]).unwrap();
+        assert!(select_reply_variant(&c, &s, &a.id).unwrap().1);
+        assert!(select_reply_variant(&c, &s, &b.id).unwrap().1);
+    }
+
+    fn transfer(from: &Connection, to: &Connection) -> sync::Applied {
+        let delta = sync::export(from, sync::inventory(to).unwrap()).unwrap();
+        let tx = to.unchecked_transaction().unwrap();
+        let result = sync::apply(&tx, delta, "test").unwrap();
+        tx.commit().unwrap();
+        result
+    }
+
+    #[test]
+    fn sync_conflict_keeps_dismissals_on_the_resolved_branch_even_on_replay() {
+        let (local, remote) = (database(), database());
+        let s = session(&local);
+        let parent = head(&local, &s).unwrap();
+        let shared = generate(&local, &s, &parent, "共同弃稿");
+        delete_from_node(&local, &s, &shared.id).unwrap();
+        let original = generate(&local, &s, &parent, "原稿");
+        transfer(&local, &remote);
+        let left = generate(&local, &s, &parent, "本地");
+        delete_from_node(&remote, &s, &original.id).unwrap();
+        let right = generate(&remote, &s, &parent, "远端");
+        assert_eq!(transfer(&remote, &local).conflicts.len(), 1);
+        assert!(transfer(&remote, &local).conflicts.is_empty());
+        let (fork, rewind): (String, String) = local
+            .query_row(
+                "SELECT id,rewound_from FROM refs WHERE head_commit_id=?",
+                [&right.commit_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_ne!(fork, s.active_branch_ref_id);
+        assert_eq!(rewind, original.commit_id);
+        assert_eq!(head(&local, &s).unwrap(), left.commit_id);
+        assert!(select_reply_variant(&local, &s, &original.id).unwrap().1);
+        let other = switch(&local, s, fork).unwrap();
+        assert_eq!(reply_variants(&local, &other).unwrap().variants.len(), 2);
+        for draft in [original, shared] {
+            assert!(select_reply_variant(&local, &other, &draft.id).is_err());
+        }
+        assert!(select_reply_variant(&local, &other, &left.id).unwrap().1);
+    }
+
+    #[test]
+    fn repeated_deletions_hide_shortcuts_only_on_the_deleting_branch_even_after_sync() {
+        let c = database();
+        let s = session(&c);
+        let parent = head(&c, &s).unwrap();
+        let first = generate(&c, &s, &parent, "初稿");
+        let saved = bookmark(&c, &s, "保留".into(), String::new()).unwrap();
+        delete_from_node(&c, &s, &first.id).unwrap();
+        let second = generate(&c, &s, &parent, "次稿");
+        cognition::revision(&c, &s).unwrap();
+        delete_from_node(&c, &s, &second.id).unwrap();
+        let last = generate(&c, &s, &parent, "定稿");
+        check(&c, &s, &last, &[&first, &second]);
+        let peer = database();
+        transfer(&c, &peer);
+        check(
+            &peer,
+            &get(&peer, &s.id).unwrap(),
+            &last,
+            &[&first, &second],
+        );
+        let restored = restore(&peer, &saved.id).unwrap();
+        assert_eq!(head(&peer, &restored).unwrap(), first.commit_id);
+        assert_eq!(latest(&peer, &restored, None).unwrap().content, "初稿");
+    }
+
+    #[test]
+    fn unicode_preview_tie_break_and_idempotence() {
+        let c = database();
+        let s = session(&c);
+        let parent = head(&c, &s).unwrap();
+        let a = generate(
+            &c,
+            &s,
+            &parent,
+            &format!(" \n 海 \t 风 {}", "🌊".repeat(90)),
+        );
+        let b = generate(&c, &s, &parent, "雾");
+        c.execute("UPDATE commits SET created_at=123", []).unwrap();
+        let result = reply_variants(&c, &s).unwrap();
+        assert_eq!(result.active_index, u32::from(b.commit_id > a.commit_id));
+        assert!(result.variants[0].commit_id < result.variants[1].commit_id);
+        assert_eq!(
+            result
+                .variants
+                .iter()
+                .find(|v| v.node_id == a.id)
+                .unwrap()
+                .preview,
+            format!("海 风 {}", "🌊".repeat(76))
+        );
+        let version = edit_version(&c, &s).unwrap();
+        assert!(!select_reply_variant(&c, &s, &b.id).unwrap().1);
+        assert_eq!(edit_version(&c, &s).unwrap(), version);
+        cognition::revision(&c, &s).unwrap();
+        assert!(select_reply_variant(&c, &s, &b.id).unwrap().1);
+        assert_eq!(head(&c, &s).unwrap(), b.commit_id);
+        assert_eq!(edit_version(&c, &s).unwrap(), version + 1);
+    }
 }

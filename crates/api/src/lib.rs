@@ -13,6 +13,10 @@ pub struct Error {
     pub code: String,
     pub message: String,
     pub details: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 impl Error {
@@ -21,6 +25,8 @@ impl Error {
             code: code.into(),
             message: message.into(),
             details: None,
+            http_status: None,
+            retry_after_ms: None,
         }
     }
     pub fn detail(mut self, details: impl Into<String>) -> Self {
@@ -366,6 +372,8 @@ pub enum Command {
         thread_id: String,
     },
     BackfillChronicle {
+        #[serde(default)]
+        force: bool,
         session_id: String,
         node_id: String,
     },
@@ -487,6 +495,10 @@ pub enum Command {
         #[serde(default)]
         preserve_asset_ids: Vec<String>,
     },
+    RefreshDirectorCues {
+        session_id: String,
+        profile_id: Option<String>,
+    },
     ConferDirector {
         session_id: String,
         message: String,
@@ -517,6 +529,8 @@ pub enum Command {
         profile_id: Option<String>,
         #[serde(default)]
         regenerate: bool,
+        #[serde(default)]
+        retry_pending_user: bool,
         #[serde(default)]
         avoid_summary: Option<String>,
     },
@@ -549,6 +563,8 @@ pub enum Command {
     },
     NextTurn {
         #[serde(default)]
+        retry_pending_user: bool,
+        #[serde(default)]
         director_preview_id: Option<String>,
         #[serde(default)]
         director_brief_override: Option<DirectorBriefPatch>,
@@ -568,6 +584,10 @@ pub enum Command {
         guidance: Option<String>,
         session_id: String,
         profile_id: Option<String>,
+    },
+    SelectReplyVariant {
+        session_id: String,
+        node_id: String,
     },
     DeleteFromNode {
         session_id: String,
@@ -816,6 +836,9 @@ pub enum Query {
         session_id: String,
         #[serde(default)]
         page: Page,
+    },
+    ListReplyVariants {
+        session_id: String,
     },
     Refs {
         session_id: String,
@@ -1221,6 +1244,7 @@ struct Contract {
     session: Session,
     reference: StoryRef,
     node: StoryNode,
+    reply_variants: ReplyVariants,
 
     hit: SearchHit,
     media: Media,

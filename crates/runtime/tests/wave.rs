@@ -16,7 +16,7 @@ fn response(v: Value) -> (&'static str, Vec<u8>) {
     (JSON, v.to_string().into_bytes())
 }
 fn sse(v: Value) -> (&'static str, Vec<u8>) {
-    let event = json!({"choices":[{"delta":{"content":v.to_string()}}]});
+    let event = json!({"choices":[{"delta":{"content":v.to_string()},"finish_reason":"stop"}]});
     (
         "text/event-stream",
         format!("data: {event}\n\ndata: [DONE]\n\n").into_bytes(),
@@ -1197,7 +1197,7 @@ async fn restore_cancels_all_pending_writers_even_with_identical_ids() {
     let sid = &s["id"];
     let state=f.cmd(json!({"type":"commit_cognition","sessionId":sid,"patch":{"threads":[{"title":"找灯"}]}})).await;
     let _chronicle = delayed_chronicle(&f, &http, sid).await;
-    let story = f.story(&s).await;
+    let mut story = f.story(&s).await;
     let node = &story.as_array().unwrap().last().unwrap()["id"];
     let lines = f
         .cmd(json!({"type":"prepare_audio_script","sessionId":sid,"nodeId":node}))
@@ -1241,6 +1241,8 @@ async fn restore_cancels_all_pending_writers_even_with_identical_ids() {
     }
     logged(&f, "史官处理取消").await;
     assert_eq!(f.q(view).await, before);
+    assert_eq!(story[2]["meta"]["chronicleStatus"], "pending");
+    story[2]["meta"]["chronicleStatus"] = json!("stale");
     assert_eq!(f.story(&s).await, story);
     assert_eq!(f.q(json!({"type":"list_media_library"})).await, json!([]));
     let next = f.cmd(json!({"type":"next_turn","sessionId":sid})).await;
@@ -2265,7 +2267,7 @@ async fn plain_text_assistance_runs_alongside_cocreation() {
             let req = http.read().await;
             let body = String::from_utf8(req.body.clone()).unwrap();
             assert!(body.contains(hint) && body.contains("用户要求") && body.contains("参考内容"));
-            let event = json!({"choices":[{"delta":{"content":answer}}]});
+            let event = json!({"choices":[{"delta":{"content":answer},"finish_reason":"stop"}]});
             req.reply(
                 "text/event-stream",
                 format!("data: {event}\n\ndata: [DONE]\n\n").as_bytes(),
@@ -2529,7 +2531,16 @@ async fn style_review_filters_before_limiting_and_extract_returns_only_a_draft()
             .is_null()
     );
     let requests = server.await.unwrap();
-    assert!(requests[0].contains("风停了") && requests[0].contains("strict"));
+    let body: Value = serde_json::from_str(requests[0].lines().last().unwrap()).unwrap();
+    let input: Value =
+        serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert!(input["messages"].to_string().contains("风停了"));
+    assert!(input["rules"].as_str().unwrap().contains("严格防抢话"));
+    assert_eq!(
+        input["axes"][3],
+        json!({"label":"抢话（玩家主权）","selected":"防抢话"})
+    );
+    assert_eq!(draft["axes"], before[0]["axes"]);
     for hidden in [
         "银色密令",
         "秘密证据原文",
@@ -2775,7 +2786,7 @@ async fn list_failures_never_echo_queries_credentials_or_provider_details() {
     let f = Fixture::new().await;
     for (status, code) in [
         ("401 Unauthorized", "provider.auth"),
-        ("429 Busy", "provider.rejected"),
+        ("429 Busy", "provider.rate_limit"),
         ("302 Found", "provider.rejected"),
         ("200 OK", "provider.protocol"),
     ] {

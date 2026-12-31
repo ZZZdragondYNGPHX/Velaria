@@ -61,11 +61,13 @@ class _DirectorDeskPanelState extends State<DirectorDeskPanel> {
     widget.stageController.addListener(_onControllerChanged);
     if (widget.stageController.directorState == null &&
         !widget.stageController.directorStateLoading &&
+        widget.stageController.directorStateError == null &&
         widget.stageController.isDirectorDeskVisible) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted &&
             widget.stageController.directorState == null &&
-            !widget.stageController.directorStateLoading) {
+            !widget.stageController.directorStateLoading &&
+            widget.stageController.directorStateError == null) {
           unawaited(widget.stageController.refreshDirectorState(silent: false));
         }
       });
@@ -101,6 +103,24 @@ class _DirectorDeskPanelState extends State<DirectorDeskPanel> {
     if (_currentContextKey() == startKey &&
         _conferController.text.trim() == text) {
       _conferController.clear();
+    }
+  }
+
+  Future<void> _retryConfer() async {
+    final sc = widget.stageController;
+    if (sc.isDirectorConsulting || sc.isDirectorContextTransitioning) return;
+    if (sc.lastConferFailureWasReroll) {
+      await sc.rerollLastDirectorConfer();
+      return;
+    }
+    final currentText = _conferController.text.trim();
+    if (currentText.isNotEmpty) {
+      await _sendConfer();
+      return;
+    }
+    final fallback = sc.lastFailedConferMessage?.trim();
+    if (fallback != null && fallback.isNotEmpty) {
+      await sc.sendDirectorConfer(fallback);
     }
   }
 
@@ -145,6 +165,24 @@ class _DirectorDeskPanelState extends State<DirectorDeskPanel> {
     final writeDisabled = busy || isRegenerating || transitioning;
     final consulting = sc.isDirectorConsulting || transitioning;
     final consultError = sc.directorConsultError;
+    final instantCueError = sc.instantCueError;
+    final stateError = sc.directorStateError?.trim();
+    final hasStateError = stateError != null && stateError.isNotEmpty;
+    final backstageError = stateView?.backstageError?.trim();
+    final hasBackstageError =
+        backstageError != null && backstageError.isNotEmpty;
+    final cueBoxError = hasStateError
+        ? stateError
+        : (hasBackstageError ? backstageError : null);
+    final cuesBusy = sc.isDirectorBackstageBusy;
+    var lastRerollableAssistantIndex = -1;
+    for (var i = chatHistory.length - 1; i >= 1; i--) {
+      if (chatHistory[i].role == 'assistant' &&
+          chatHistory[i - 1].role == 'user') {
+        lastRerollableAssistantIndex = i;
+        break;
+      }
+    }
 
     return ListView(
       key: const Key('vela_backstage_director_tab'),
@@ -290,6 +328,17 @@ class _DirectorDeskPanelState extends State<DirectorDeskPanel> {
               ],
             ),
           ),
+          if (!isStateLoading && hasStateError) ...<Widget>[
+            const SizedBox(height: 8),
+            _InlineDirectorErrorRow(
+              key: const Key('vela_director_cue_error'),
+              retryKey: const Key('vela_director_cue_retry'),
+              retryLabel: '重新读取',
+              message: stateError,
+              retryDisabled: sc.directorStateLoading || transitioning,
+              onRetry: () => unawaited(sc.refreshDirectorState(silent: false)),
+            ),
+          ],
         ],
 
         // 正在生效区：定向戏条 / 进行中事件弧（有则显、无则隐）
@@ -320,45 +369,68 @@ class _DirectorDeskPanelState extends State<DirectorDeskPanel> {
             icon: Icons.casino_outlined,
           ),
           const SizedBox(height: 8),
-          Row(
+          Column(
             key: const Key('vela_director_instant_cue_section'),
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              Expanded(
-                child: TextField(
-                  key: const Key('vela_director_instant_hint_input'),
-                  controller: _focusHintController,
-                  enabled: !sc.rollingInstantCue,
-                  textInputAction: TextInputAction.done,
-                  onSubmitted: (_) {
-                    if (!consulting) {
-                      unawaited(
-                        sc.rollInstantCue(focusHint: _focusHintController.text),
-                      );
-                    }
-                  },
-                  style: VelaTypography.ui(fontSize: 12.5, color: theme.ink),
-                  decoration: const InputDecoration(
-                    isDense: true,
-                    hintText: '聚焦提示（可选，如：围绕当前对话/战斗）',
-                    contentPadding: EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 8,
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: TextField(
+                      key: const Key('vela_director_instant_hint_input'),
+                      controller: _focusHintController,
+                      enabled: !sc.rollingInstantCue,
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (_) {
+                        if (!consulting) {
+                          unawaited(
+                            sc.rollInstantCue(
+                              focusHint: _focusHintController.text,
+                            ),
+                          );
+                        }
+                      },
+                      style: VelaTypography.ui(
+                        fontSize: 12.5,
+                        color: theme.ink,
+                      ),
+                      decoration: const InputDecoration(
+                        isDense: true,
+                        hintText: '聚焦提示（可选，如：围绕当前对话/战斗）',
+                        contentPadding: EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 8,
+                        ),
+                      ),
                     ),
                   ),
+                  const SizedBox(width: 8),
+                  VelaPillButton(
+                    key: const Key('vela_director_roll_cue_btn'),
+                    label: sc.rollingInstantCue ? '摇取中…' : '摇贴脸变数',
+                    size: VelaButtonSize.sm,
+                    variant: VelaButtonVariant.gold,
+                    onPressed: consulting
+                        ? null
+                        : () => unawaited(
+                            sc.rollInstantCue(
+                              focusHint: _focusHintController.text,
+                            ),
+                          ),
+                  ),
+                ],
+              ),
+              if (instantCueError != null) ...<Widget>[
+                const SizedBox(height: 6),
+                _InlineDirectorErrorRow(
+                  key: const Key('vela_director_instant_cue_error'),
+                  retryKey: const Key('vela_director_instant_cue_retry'),
+                  message: instantCueError,
+                  retryDisabled: consulting,
+                  onRetry: () => unawaited(sc.retryRollInstantCue()),
                 ),
-              ),
-              const SizedBox(width: 8),
-              VelaPillButton(
-                key: const Key('vela_director_roll_cue_btn'),
-                label: sc.rollingInstantCue ? '摇取中…' : '摇贴脸变数',
-                size: VelaButtonSize.sm,
-                variant: VelaButtonVariant.gold,
-                onPressed: consulting
-                    ? null
-                    : () => unawaited(
-                        sc.rollInstantCue(focusHint: _focusHintController.text),
-                      ),
-              ),
+              ],
             ],
           ),
           if (instantCue != null) ...<Widget>[
@@ -383,15 +455,63 @@ class _DirectorDeskPanelState extends State<DirectorDeskPanel> {
               title: '待命切口盒',
               icon: Icons.inbox_outlined,
               count: cueBox.length,
+              trailing: IconButton(
+                key: const Key('vela_refresh_director_cues'),
+                tooltip: '刷新待命切口',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints.tightFor(
+                  width: 28,
+                  height: 28,
+                ),
+                padding: EdgeInsets.zero,
+                onPressed: (cuesBusy || transitioning)
+                    ? null
+                    : () => unawaited(sc.refreshDirectorCues()),
+                icon: cuesBusy
+                    ? SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.8,
+                          color: theme.teaGold,
+                        ),
+                      )
+                    : Icon(
+                        Icons.refresh_rounded,
+                        size: 16,
+                        color: transitioning
+                            ? theme.inkFaint.withValues(alpha: 0.45)
+                            : theme.inkSoft,
+                      ),
+              ),
             ),
             const SizedBox(height: 8),
-            if (cueBox.isEmpty)
+            if (cueBoxError != null) ...<Widget>[
+              Padding(
+                padding: EdgeInsets.only(bottom: cueBox.isEmpty ? 0 : 8),
+                child: _InlineDirectorErrorRow(
+                  key: const Key('vela_director_cue_error'),
+                  retryKey: const Key('vela_director_cue_retry'),
+                  retryLabel: hasStateError ? '重新读取' : '重新生成',
+                  message: cueBoxError,
+                  retryDisabled: hasStateError
+                      ? (sc.directorStateLoading || transitioning)
+                      : (cuesBusy || transitioning),
+                  onRetry: () => unawaited(
+                    hasStateError
+                        ? sc.refreshDirectorState(silent: false)
+                        : sc.refreshDirectorCues(),
+                  ),
+                ),
+              ),
+            ],
+            if (cueBox.isEmpty && cueBoxError == null)
               Text(
                 '暂无待命切口，推进剧情后将由幕后编剧自动补充',
                 key: const Key('vela_director_cue_box_empty'),
                 style: VelaTypography.ui(fontSize: 12, color: theme.inkFaint),
               )
-            else
+            else if (cueBox.isNotEmpty)
               Column(
                 key: const Key('vela_director_cue_box'),
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -517,10 +637,20 @@ class _DirectorDeskPanelState extends State<DirectorDeskPanel> {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: chatHistory
-                      .map(
-                        (msg) => _ConferMessageTile(
+                      .asMap()
+                      .entries
+                      .map((entry) {
+                        final idx = entry.key;
+                        final msg = entry.value;
+                        final isLastRerollable =
+                            idx == lastRerollableAssistantIndex;
+                        return _ConferMessageTile(
                           message: msg,
                           busy: writeDisabled,
+                          rerollDisabled: consulting,
+                          onReroll: isLastRerollable
+                              ? () => unawaited(sc.rerollLastDirectorConfer())
+                              : null,
                           onApplyProposal: msg.proposal == null
                               ? null
                               : () => unawaited(
@@ -532,8 +662,8 @@ class _DirectorDeskPanelState extends State<DirectorDeskPanel> {
                                     sourceMessageId: msg.id,
                                   ),
                                 ),
-                        ),
-                      )
+                        );
+                      })
                       .toList(growable: false),
                 ),
               if (sc.conferLoading)
@@ -563,13 +693,12 @@ class _DirectorDeskPanelState extends State<DirectorDeskPanel> {
               if (consultError != null)
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
-                  child: Text(
-                    consultError,
+                  child: _InlineDirectorErrorRow(
                     key: const Key('vela_director_consult_error'),
-                    style: VelaTypography.ui(
-                      fontSize: 11.5,
-                      color: theme.danger,
-                    ),
+                    retryKey: const Key('vela_confer_retry'),
+                    message: consultError,
+                    retryDisabled: consulting,
+                    onRetry: () => unawaited(_retryConfer()),
                   ),
                 ),
               const SizedBox(height: 8),
@@ -1116,15 +1245,80 @@ class _ClockThreadCard extends StatelessWidget {
   }
 }
 
+class _InlineDirectorErrorRow extends StatelessWidget {
+  const _InlineDirectorErrorRow({
+    super.key,
+    required this.retryKey,
+    this.retryLabel = '重试',
+    required this.message,
+    required this.retryDisabled,
+    required this.onRetry,
+  });
+
+  final Key retryKey;
+  final String retryLabel;
+  final String message;
+  final bool retryDisabled;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = VelaTheme.of(context);
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: <Widget>[
+        Icon(Icons.error_outline_rounded, size: 14, color: theme.danger),
+        const SizedBox(width: 5),
+        Expanded(
+          child: Text(
+            message,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: VelaTypography.ui(
+              fontSize: 11.5,
+              height: 1.35,
+              color: theme.danger,
+            ),
+          ),
+        ),
+        const SizedBox(width: 6),
+        TextButton(
+          key: retryKey,
+          style: TextButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+            minimumSize: Size.zero,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            foregroundColor: theme.teaGold,
+          ),
+          onPressed: retryDisabled ? null : onRetry,
+          child: Text(
+            retryLabel,
+            style: VelaTypography.ui(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: retryDisabled ? theme.inkFaint : theme.teaGold,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _ConferMessageTile extends StatelessWidget {
   const _ConferMessageTile({
     required this.message,
     required this.busy,
+    this.rerollDisabled = false,
+    this.onReroll,
     this.onApplyProposal,
   });
 
   final DirectorConferMessageVm message;
   final bool busy;
+  final bool rerollDisabled;
+  final VoidCallback? onReroll;
   final VoidCallback? onApplyProposal;
 
   @override
@@ -1220,21 +1414,42 @@ class _ConferMessageTile extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 6),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: VelaPillButton(
-                        key: Key('vela_director_apply_proposal_${message.id}'),
-                        label: singleStep ? '递给下场戏' : '启用轻轨道',
-                        size: VelaButtonSize.sm,
-                        variant: message.applied
-                            ? VelaButtonVariant.secondary
-                            : VelaButtonVariant.gold,
-                        onPressed: busy ? null : onApplyProposal,
-                      ),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      alignment: WrapAlignment.end,
+                      children: <Widget>[
+                        if (onReroll != null)
+                          VelaPillButton(
+                            key: const Key('vela_confer_reroll_last'),
+                            label: '重 roll',
+                            size: VelaButtonSize.sm,
+                            variant: VelaButtonVariant.ghost,
+                            onPressed: rerollDisabled ? null : onReroll,
+                          ),
+                        VelaPillButton(
+                          key: Key('vela_director_apply_proposal_${message.id}'),
+                          label: singleStep ? '递给下场戏' : '启用轻轨道',
+                          size: VelaButtonSize.sm,
+                          variant: message.applied
+                              ? VelaButtonVariant.secondary
+                              : VelaButtonVariant.gold,
+                          onPressed: busy ? null : onApplyProposal,
+                        ),
+                      ],
                     ),
                   ],
                 ),
               ),
+            ),
+          ] else if (!isUser && onReroll != null) ...<Widget>[
+            const SizedBox(height: 4),
+            VelaPillButton(
+              key: const Key('vela_confer_reroll_last'),
+              label: '重 roll',
+              size: VelaButtonSize.sm,
+              variant: VelaButtonVariant.ghost,
+              onPressed: rerollDisabled ? null : onReroll,
             ),
           ],
         ],

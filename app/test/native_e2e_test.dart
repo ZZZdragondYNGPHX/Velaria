@@ -220,34 +220,57 @@ void main() {
       test('Wave 7B · 新库配方、风格文件与局内快照独立往返', () async {
         final catalog = await gateway.getStyleCatalog();
         final styles = await gateway.listStyles();
-        expect(catalog.components, hasLength(15));
-        expect(catalog.recipes, hasLength(5));
+        expect(catalog.axes, hasLength(7));
+        expect(catalog.components, hasLength(14));
+        expect(catalog.recipes, hasLength(1));
         expect(
           styles.map((s) => s.id),
           unorderedEquals(catalog.recipes.map((s) => s.id)),
         );
-        final template = styles.firstWhere((s) => !s.isDefault);
-        const controls = StyleControlsVm(
-          pov: sdk.NarrativePov.firstPerson,
-          pace: sdk.NarrativePace.fast,
-          length: sdk.NarrativeLength.detailed,
-          agency: sdk.PlayerAgency.lightMirror,
+        final template = await gateway.saveStyle(
+          styles.single.copyWith(id: '', name: '自定义风格', isDefault: false),
         );
+        final updatedAxes = [
+          for (final axis in template.axes)
+            switch (axis.id) {
+              'pov' => axis.copyWith(selected: 'first'),
+              'pace' => axis.copyWith(selected: 'fast'),
+              'length' => axis.copyWith(selected: 'detailed'),
+              'agency' => axis.copyWith(selected: 'semi'),
+              _ => axis,
+            },
+          const StyleAxisVm(
+            id: 'custom-tone',
+            label: '镜头温度',
+            selected: 'warm',
+            options: [
+              StyleAxisOptionVm(
+                id: 'warm',
+                label: '温润',
+                content: '保持温和细致的观察。',
+                anchor: '镜头温润',
+              ),
+            ],
+          ),
+        ];
         final saved = await gateway.saveStyle(
-          template.copyWith(isDefault: true, summary: '独立摘要', controls: controls),
+          template.copyWith(isDefault: true, summary: '独立摘要', axes: updatedAxes),
         );
         final reloaded = (await gateway.listStyles()).singleWhere(
           (s) => s.isDefault,
         );
         expect(reloaded.id, saved.id);
         expect(reloaded.summary, '独立摘要');
-        expect(reloaded.controls.toJson(), controls.toJson());
+        expect(
+          reloaded.toSdk().toJson()['axes'],
+          saved.toSdk().toJson()['axes'],
+        );
         final json = await gateway.exportNarrativeStyle(saved.id);
         final copy = await gateway.importNarrativeStyle(json);
         expect(copy.id, isNot(saved.id));
         expect(copy.isDefault, isFalse);
         expect(copy.summary, saved.summary);
-        expect(copy.controls.toJson(), controls.toJson());
+        expect(copy.toSdk().toJson()['axes'], saved.toSdk().toJson()['axes']);
         expect(copy.renderPreview(), saved.renderPreview());
         final stage = await gateway.createSession(
           inlineScenario: const Scenario(
@@ -263,23 +286,35 @@ void main() {
         final local = await gateway.updateSession(
           sid,
           styleOverride: saved.copyWith(
-            controls: const StyleControlsVm(),
+            axes: [
+              for (final a in saved.axes)
+                a.id == 'pov' ? a.copyWith(selected: 'auto') : a,
+            ],
             blocks: [saved.blocks.first.copyWith(enabled: false)],
           ),
         );
         expect(local.session.snapshot!.styleId, saved.id);
         expect(local.activeStyle!.blocks.single.enabled, isFalse);
-        expect(local.activeStyle!.controls.pov, sdk.NarrativePov.auto);
+        expect(
+          local.activeStyle!.axes.singleWhere((a) => a.id == 'pov').selected,
+          'auto',
+        );
         final unchanged = (await gateway.listStyles()).singleWhere(
           (s) => s.id == saved.id,
         );
-        expect(unchanged.controls.toJson(), controls.toJson());
+        expect(
+          unchanged.toSdk().toJson()['axes'],
+          saved.toSdk().toJson()['axes'],
+        );
         expect(unchanged.blocks.first.enabled, isTrue);
         await gateway.saveStyle(saved.copyWith(summary: '修订摘要'));
         expect((await gateway.loadSession(sid)).activeStyle!.summary, '独立摘要');
         final fresh = await gateway.updateSession(sid, styleId: saved.id);
         expect(fresh.activeStyle!.summary, '修订摘要');
-        expect(fresh.activeStyle!.controls.toJson(), controls.toJson());
+        expect(
+          fresh.activeStyle!.toSdk().toJson()['axes'],
+          saved.toSdk().toJson()['axes'],
+        );
         final reset = await gateway.updateSession(sid, styleId: '');
         expect(reset.activeStyle!.name, '剧本内嵌');
       });
@@ -626,6 +661,7 @@ void main() {
               'choices': [
                 {
                   'delta': {'content': replies.current},
+                  'finish_reason': 'stop',
                 },
               ],
             });
@@ -1591,8 +1627,9 @@ e => e.attempt === 0 ? {retry:true} :
         () async {
           // 默认配方的开关块支持排序与修改。
           final initialStyles = await gateway.listStyles();
-          final immersive = initialStyles.firstWhere((s) => s.name == '克制叙事（默认）');
-          expect(immersive.blocks, hasLength(8));
+          final immersive = initialStyles.firstWhere((s) => s.name == '通用叙事');
+          expect(immersive.axes, hasLength(7));
+          expect(immersive.blocks, hasLength(14));
           expect(immersive.blocks[0].enabled, isTrue);
           expect(immersive.blocks[1].enabled, isTrue);
           expect(immersive.blocks[2].enabled, isTrue);
@@ -1619,9 +1656,9 @@ e => e.attempt === 0 ? {retry:true} :
             (s) => s.id == savedStyle.id,
           );
           expect(persistedStyle.blocks, hasLength(3));
-          expect(persistedStyle.blocks[0].title, '去复述强化');
+          expect(persistedStyle.blocks[0].title, '实质推进与时长剪裁');
           expect(persistedStyle.blocks[0].enabled, isTrue);
-          expect(persistedStyle.blocks[1].title, '创作取舍总纲');
+          expect(persistedStyle.blocks[1].title, '人物独立与高主动');
           expect(persistedStyle.blocks[1].enabled, isFalse);
           expect(persistedStyle.blocks[2].id, 'custom_block_1');
           expect(persistedStyle.blocks[2].title, '潮汐细节强化');
@@ -1633,7 +1670,7 @@ e => e.attempt === 0 ? {retry:true} :
           );
           expect(
             persistedStyle.renderPreview(),
-            isNot(contains('多写人物可感知的细微动作')),
+            isNot(contains(immersive.blocks[0].content)),
           );
 
           // 2. LlmProfile 五项新官方参数往返持久化（OpenAI 兼容 + Gemini）
@@ -2256,6 +2293,583 @@ e => e.attempt === 0 ? {retry:true} :
           final afterStats = await gateway.loadRemoteMediaCacheStats();
           expect(afterStats.fileCount, 0);
           expect(afterStats.totalBytes, 0);
+        },
+      );
+
+      test(
+        '真实 FFI 联调：显式导演预审失败真实进入保稿错误态 + 预审下玩家末楼 retryPendingUser 开拍不报 preview_stale',
+        () async {
+          final liveDir = await Directory.systemTemp.createTemp(
+            'velaria_pack1_ffi_',
+          );
+          addTearDown(() async {
+            if (liveDir.existsSync()) {
+              await liveDir.delete(recursive: true);
+            }
+          });
+          final liveGateway = await NativeVelariaGateway.open(
+            databasePath: '${liveDir.path}/pack1_live.sqlite',
+            libraryPath: defaultLibPath,
+            registerMemoryPressureObserver: false,
+          );
+          addTearDown(liveGateway.dispose);
+
+          var phase = 'fail_preview';
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => server.close(force: true));
+          server.listen((req) async {
+            await utf8.decoder.bind(req).join();
+            if (phase == 'fail_preview') {
+              req.response.statusCode = 401;
+              req.response.headers.contentType = ContentType.json;
+              req.response.write(
+                jsonEncode({
+                  'error': {'message': 'Invalid API key'},
+                }),
+              );
+              await req.response.close();
+              return;
+            }
+            req.response.headers.contentType = ContentType(
+              'text',
+              'event-stream',
+              charset: 'utf-8',
+            );
+            final content = phase == 'preview_ok'
+                ? jsonEncode({
+                    'beat': 'live_scene',
+                    'sceneAnchor': '铁门紧闭',
+                    'dramaticFocus': '回应敲门声并引出屋内人物。',
+                    'adjudication': '正常推进，无额外检定。',
+                    'riskGuards': ['不抢替玩家行动'],
+                  })
+                : '门后传来低沉的回应。';
+            req.response.write(
+              'data: ${jsonEncode({'choices': [{'delta': {'content': content}, 'finish_reason': null}]})}\n\n',
+            );
+            req.response.write(
+              'data: ${jsonEncode({'choices': [{'delta': {}, 'finish_reason': 'stop'}]})}\n\n',
+            );
+            req.response.write('data: [DONE]\n\n');
+            await req.response.close();
+          });
+
+          final savedProvider = await liveGateway.saveProvider(
+            ProviderVm(
+              id: 'pack1_local_llm',
+              name: 'Pack1 本地模拟',
+              kind: ProviderKind.llm,
+              presetKey: 'openai',
+              endpoint: 'http://127.0.0.1:${server.port}',
+              modelId: 'pack1-mock',
+              isDefault: true,
+            ),
+            apiKeyPlaintext: 'sk-pack1-local',
+          );
+          await liveGateway.setModelBinding('director', savedProvider.id);
+          await liveGateway.saveNarrativePolicy(
+            const NarrativePolicyVm(enableDirector: true),
+          );
+
+          final scenario = await liveGateway.putScenario(
+            const Scenario(
+              workId: 'e2e_pack1_director',
+              title: '包1预审实测',
+              openings: <String>['雨夜，你站在铁门前。'],
+            ),
+          );
+          final created = await liveGateway.createSession(
+            scenarioId: scenario.id,
+            enableDirector: true,
+            directorPreview: true,
+          );
+          final sid = created.session.id;
+
+          final shell = AppShellController(gateway: liveGateway);
+          final stage = StageSessionController(
+            gateway: liveGateway,
+            shell: shell,
+          );
+          addTearDown(() {
+            stage.dispose();
+            shell.dispose();
+          });
+          stage.syncNarrativePolicy(
+            const NarrativePolicyVm(enableDirector: true),
+          );
+          await stage.openSession(sid);
+          expect(stage.isDirectorPreviewEnabled, isTrue);
+
+          // 1. 显式导演预审失败不再静默降级，必须返回真实 ApiError 并进入保稿错误态
+          final previewOutcome = await stage.sendMessage(
+            '推开铁门。',
+            previewSource: DirectorPreviewSource.composer,
+          );
+          expect(previewOutcome, SendMessageOutcome.previewing);
+          expect(stage.pendingDirectorPreview, isNotNull);
+          expect(stage.pendingDirectorPreview!.hasError, isTrue);
+          expect(stage.pendingDirectorPreview!.result, isNull);
+          expect(stage.pendingDirectorPreview!.errorMessage, contains('401'));
+
+          await stage.discardDirectorPreview();
+          expect(stage.pendingDirectorPreview, isNull);
+
+          // 2. 制造未回复玩家末楼，在预审开启状态下点「让 AI 回复」(retryPendingUser: true)
+          //    previewDirector 与 nextTurn 均透传 retryPendingUser: true，开拍绝不报 director.preview_stale
+          await liveGateway.client.appendMessage(
+            sid,
+            '我先敲了三下门。',
+            role: sdk.StoryRole.user,
+          );
+          await stage.openSession(sid);
+          expect(stage.activeStage!.passages.last.isUser, isTrue);
+
+          phase = 'preview_ok';
+          final retryPreviewOutcome = await stage.nextTurn(
+            retryPendingUser: true,
+          );
+          expect(retryPreviewOutcome, SendMessageOutcome.previewing);
+          expect(stage.pendingDirectorPreview, isNotNull);
+          expect(stage.pendingDirectorPreview!.hasError, isFalse);
+          expect(stage.pendingDirectorPreview!.result, isNotNull);
+          expect(stage.pendingDirectorPreview!.retryPendingUser, isTrue);
+
+          phase = 'chat_ok';
+          final confirmOutcome = await stage.confirmDirectorPreview();
+          expect(confirmOutcome, SendMessageOutcome.sent);
+          expect(stage.activeStage!.passages.last.isUser, isFalse);
+          expect(
+            stage.activeStage!.passages.last.content,
+            contains('门后传来低沉的回应。'),
+          );
+        },
+      );
+
+      test(
+        '真实 FFI 联调：生成 → 重刷两次 → listReplyVariants 返回 3 个候选 → selectReplyVariant 切回第 1 版并同步正文与世界投影',
+        () async {
+          final liveDir = await Directory.systemTemp.createTemp(
+            'velaria_pack2_ffi_',
+          );
+          addTearDown(() async {
+            if (liveDir.existsSync()) {
+              await liveDir.delete(recursive: true);
+            }
+          });
+          final liveGateway = await NativeVelariaGateway.open(
+            databasePath: '${liveDir.path}/pack2_live.sqlite',
+            libraryPath: defaultLibPath,
+            registerMemoryPressureObserver: false,
+          );
+          addTearDown(liveGateway.dispose);
+
+          final queue = <String>[
+            '我到了东门，捡到金币。',
+            jsonEncode({
+              'patch': {
+                'claims': [
+                  {
+                    'subjectEntityId': '我',
+                    'predicate': 'location',
+                    'value': '东门',
+                    'quote': '东门',
+                  },
+                  {
+                    'subjectEntityId': '我',
+                    'predicate': 'tracker:gold',
+                    'value': '1',
+                    'quote': '捡到金币',
+                  },
+                ],
+              },
+            }),
+            '我到了南桥，捡到金币。',
+            jsonEncode({
+              'patch': {
+                'claims': [
+                  {
+                    'subjectEntityId': '我',
+                    'predicate': 'location',
+                    'value': '南桥',
+                    'quote': '南桥',
+                  },
+                  {
+                    'subjectEntityId': '我',
+                    'predicate': 'tracker:gold',
+                    'value': '2',
+                    'quote': '捡到金币',
+                  },
+                ],
+              },
+            }),
+            '我到了西山，捡到金币。',
+            jsonEncode({
+              'patch': {
+                'claims': [
+                  {
+                    'subjectEntityId': '我',
+                    'predicate': 'location',
+                    'value': '西山',
+                    'quote': '西山',
+                  },
+                  {
+                    'subjectEntityId': '我',
+                    'predicate': 'tracker:gold',
+                    'value': '3',
+                    'quote': '捡到金币',
+                  },
+                ],
+              },
+            }),
+          ];
+
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => server.close(force: true));
+          server.listen((req) async {
+            await utf8.decoder.bind(req).join();
+            final content = queue.removeAt(0);
+            req.response.headers.contentType = ContentType(
+              'text',
+              'event-stream',
+              charset: 'utf-8',
+            );
+            req.response.write(
+              'data: ${jsonEncode({'choices': [{'delta': {'content': content}, 'finish_reason': null}]})}\n\n',
+            );
+            req.response.write(
+              'data: ${jsonEncode({'choices': [{'delta': {}, 'finish_reason': 'stop'}]})}\n\n',
+            );
+            req.response.write('data: [DONE]\n\n');
+            await req.response.close();
+          });
+
+          final savedProvider = await liveGateway.saveProvider(
+            ProviderVm(
+              id: 'pack2_local_llm',
+              name: 'Pack2 本地模拟',
+              kind: ProviderKind.llm,
+              presetKey: 'openai',
+              endpoint: 'http://127.0.0.1:${server.port}',
+              modelId: 'pack2-mock',
+              isDefault: true,
+            ),
+            apiKeyPlaintext: 'sk-pack2-local',
+          );
+          await liveGateway.setModelBinding('historian', savedProvider.id);
+          await liveGateway.saveNarrativePolicy(
+            const NarrativePolicyVm(enableSilentHistorian: true),
+          );
+
+          final created = await liveGateway.createSession(
+            inlineScenario: const Scenario(
+              workId: 'e2e_pack2_variants',
+              title: '包2候选实测',
+              openings: <String>['出发。'],
+              trackers: <sdk.TrackerDef>[
+                sdk.TrackerDef(
+                  key: 'gold',
+                  label: '金币',
+                  kind: sdk.TrackerKind.counter,
+                  initialValue: 0,
+                ),
+              ],
+            ),
+            autoExtractMemory: true,
+          );
+          final sid = created.session.id;
+
+          final shell = AppShellController(gateway: liveGateway);
+          final stage = StageSessionController(
+            gateway: liveGateway,
+            shell: shell,
+          );
+          addTearDown(() {
+            stage.dispose();
+            shell.dispose();
+          });
+          stage.syncNarrativePolicy(
+            const NarrativePolicyVm(enableSilentHistorian: true),
+          );
+          await stage.openSession(sid);
+          await stage.refreshReplyVariants();
+          expect(stage.replyVariants.variants, isEmpty);
+
+          double goldValue() => stage.activeStage!.trackers
+              .firstWhere((t) => t.defId == 'gold')
+              .numericValue;
+
+          Future<void> waitEvolved(String nodeId) async {
+            await liveGateway.backgroundEvents
+                .firstWhere(
+                  (e) =>
+                      e.kind == 'node_evolved' &&
+                      e.sessionId == sid &&
+                      e.nodeId == nodeId,
+                )
+                .timeout(const Duration(seconds: 5));
+            await stage.refreshActiveStageIfOpen();
+          }
+
+          // 1. 首次生成 + 自动史官抽取（东门，金币 1）
+          final evolved1 = liveGateway.backgroundEvents
+              .firstWhere((e) => e.kind == 'node_evolved' && e.sessionId == sid)
+              .timeout(const Duration(seconds: 5));
+          expect(await stage.sendMessage('去哪？'), SendMessageOutcome.sent);
+          final v1Id = stage.activeStage!.passages.last.id;
+          expect(stage.activeStage!.passages.last.content, '我到了东门，捡到金币。');
+          final ev1 = await evolved1;
+          if (ev1.nodeId != v1Id) await waitEvolved(v1Id);
+          await stage.refreshActiveStageIfOpen();
+          expect(goldValue(), 1.0);
+          expect(
+            stage.activeStage!.claims.any((c) => c.value == '东门'),
+            isTrue,
+          );
+
+          // 2. 第一次重刷 + 自动史官抽取（南桥，金币 2）
+          final evolved2 = liveGateway.backgroundEvents
+              .firstWhere(
+                (e) =>
+                    e.kind == 'node_evolved' &&
+                    e.sessionId == sid &&
+                    e.nodeId != v1Id,
+              )
+              .timeout(const Duration(seconds: 5));
+          expect(await stage.regenerateLast(), SendMessageOutcome.sent);
+          final v2Id = stage.activeStage!.passages.last.id;
+          expect(v2Id, isNot(v1Id));
+          expect(stage.activeStage!.passages.last.content, '我到了南桥，捡到金币。');
+          final ev2 = await evolved2;
+          if (ev2.nodeId != v2Id) await waitEvolved(v2Id);
+          await stage.refreshActiveStageIfOpen();
+          expect(goldValue(), 2.0);
+          expect(
+            stage.activeStage!.claims.any((c) => c.value == '南桥'),
+            isTrue,
+          );
+
+          // 3. 第二次重刷 + 自动史官抽取（西山，金币 3）
+          final evolved3 = liveGateway.backgroundEvents
+              .firstWhere(
+                (e) =>
+                    e.kind == 'node_evolved' &&
+                    e.sessionId == sid &&
+                    e.nodeId != v1Id &&
+                    e.nodeId != v2Id,
+              )
+              .timeout(const Duration(seconds: 5));
+          expect(
+            await stage.regenerateLast(guidance: '往西山走'),
+            SendMessageOutcome.sent,
+          );
+          final v3Id = stage.activeStage!.passages.last.id;
+          expect(v3Id, isNot(v2Id));
+          expect(stage.activeStage!.passages.last.content, '我到了西山，捡到金币。');
+          final ev3 = await evolved3;
+          if (ev3.nodeId != v3Id) await waitEvolved(v3Id);
+          await stage.refreshActiveStageIfOpen();
+          expect(goldValue(), 3.0);
+          expect(
+            stage.activeStage!.claims.any((c) => c.value == '西山'),
+            isTrue,
+          );
+
+          // 4. listReplyVariants 返回 3 个候选且当前位于第 3 版（index = 2）
+          final directVariants = await liveGateway.listReplyVariants(sid);
+          expect(directVariants.variants, hasLength(3));
+          expect(
+            directVariants.variants.map((v) => v.nodeId).toList(),
+            <String>[v1Id, v2Id, v3Id],
+          );
+          expect(directVariants.activeNodeId, v3Id);
+          expect(directVariants.activeIndex, 2);
+          expect(stage.replyVariants.variants, hasLength(3));
+          expect(stage.replyVariants.activeIndex, 2);
+
+          // 5. selectReplyVariant 切回第 1 版，核验正文与世界投影同步切回
+          expect(await stage.selectReplyVariant(v1Id), isTrue);
+          expect(stage.activeStage!.passages.last.id, v1Id);
+          expect(stage.activeStage!.passages.last.content, '我到了东门，捡到金币。');
+          expect(stage.replyVariants.activeNodeId, v1Id);
+          expect(stage.replyVariants.activeIndex, 0);
+          expect(stage.replyVariants.variants, hasLength(3));
+          expect(goldValue(), 1.0);
+          expect(
+            stage.activeStage!.claims.any((c) => c.value == '东门'),
+            isTrue,
+          );
+          expect(
+            stage.activeStage!.claims.any((c) => c.value == '西山'),
+            isFalse,
+          );
+
+          // 6. 方向步进切至第 2 版，核验正文与世界投影同步切至第 2 版
+          expect(await stage.stepReplyVariant(1), isTrue);
+          expect(stage.activeStage!.passages.last.id, v2Id);
+          expect(stage.activeStage!.passages.last.content, '我到了南桥，捡到金币。');
+          expect(stage.replyVariants.activeIndex, 1);
+          expect(goldValue(), 2.0);
+          expect(
+            stage.activeStage!.claims.any((c) => c.value == '南桥'),
+            isTrue,
+          );
+        },
+      );
+
+      test(
+        '真实 FFI 联调：refreshDirectorCues 成功替换切口盒 + 失败保留旧切口盒并返回 backstageError',
+        () async {
+          final liveDir = await Directory.systemTemp.createTemp(
+            'velaria_pack3_ffi_',
+          );
+          addTearDown(() async {
+            if (liveDir.existsSync()) {
+              await liveDir.delete(recursive: true);
+            }
+          });
+          final liveGateway = await NativeVelariaGateway.open(
+            databasePath: '${liveDir.path}/pack3_live.sqlite',
+            libraryPath: defaultLibPath,
+            registerMemoryPressureObserver: false,
+          );
+          addTearDown(liveGateway.dispose);
+
+          var mode = 'cues_v1';
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => server.close(force: true));
+          server.listen((req) async {
+            await utf8.decoder.bind(req).join();
+            if (mode == 'fail_500') {
+              req.response.statusCode = HttpStatus.internalServerError;
+              req.response.headers.contentType = ContentType.json;
+              req.response.write(
+                jsonEncode({
+                  'error': {'message': 'director backstage overloaded'},
+                }),
+              );
+              await req.response.close();
+              return;
+            }
+            final payload = mode == 'cues_v1'
+                ? jsonEncode({
+                    'cues': [
+                      {
+                        'title': '潮声密信',
+                        'opening': '旧柜台缝里滑出一张带海盐味的折纸。',
+                        'core': '信上只写着今夜子时前不可开后门。',
+                        'development': '窗外渐起巡哨哨声。',
+                        'closing': '把是否应门交由主角决定。',
+                        'isCrisis': false,
+                        'estimatedTurns': 2,
+                        'seedId': null,
+                      },
+                    ],
+                  })
+                : jsonEncode({
+                    'cues': [
+                      {
+                        'title': '码头钟鸣',
+                        'opening': '未到整点，雾港钟楼却突兀敲响三声。',
+                        'core': '钟声是老水手约定的紧急信号。',
+                        'development': '巷口脚步逐渐聚拢。',
+                        'closing': '顺势收束当前段落。',
+                        'isCrisis': false,
+                        'estimatedTurns': 2,
+                        'seedId': null,
+                      },
+                    ],
+                  });
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'choices': [
+                  {
+                    'message': {'role': 'assistant', 'content': payload},
+                    'finish_reason': 'stop',
+                  },
+                ],
+              }),
+            );
+            await req.response.close();
+          });
+
+          final savedProvider = await liveGateway.saveProvider(
+            ProviderVm(
+              id: 'pack3_director_llm',
+              name: 'Pack3 导演本地模拟',
+              kind: ProviderKind.llm,
+              presetKey: 'openai',
+              endpoint: 'http://127.0.0.1:${server.port}',
+              modelId: 'pack3-director-mock',
+              isDefault: true,
+            ),
+            apiKeyPlaintext: 'sk-pack3-local',
+          );
+          await liveGateway.setModelBinding('director', savedProvider.id);
+          await liveGateway.saveNarrativePolicy(
+            const NarrativePolicyVm(enableDirector: true),
+          );
+
+          final created = await liveGateway.createSession(
+            inlineScenario: const Scenario(
+              workId: 'e2e_pack3_backstage',
+              title: '包3幕后编剧实测',
+              openings: <String>['海雾正漫过潮声书店的石阶。'],
+            ),
+            enableDirector: true,
+            directorMode: sdk.DirectorMode.director,
+          );
+          final sid = created.session.id;
+
+          final shell = AppShellController(gateway: liveGateway);
+          final stage = StageSessionController(
+            gateway: liveGateway,
+            shell: shell,
+          );
+          addTearDown(() {
+            stage.dispose();
+            shell.dispose();
+          });
+          stage.syncNarrativePolicy(
+            const NarrativePolicyVm(enableDirector: true),
+          );
+          await stage.openSession(sid);
+          await stage.refreshDirectorState(silent: false);
+
+          // 1. 首次手动刷新成功：替换切口盒且无 backstageError
+          expect(await stage.refreshDirectorCues(), isTrue);
+          expect(stage.directorState?.backstageError, isNull);
+          expect(
+            stage.directorState?.backstage.cueBox.map((c) => c.title).toList(),
+            <String>['潮声密信'],
+          );
+
+          // 2. 第二次刷新触发服务端 500 失败：保留原有切口盒且同步呈现 backstageError
+          mode = 'fail_500';
+          expect(await stage.refreshDirectorCues(), isFalse);
+          expect(
+            stage.directorState?.backstage.cueBox.map((c) => c.title).toList(),
+            <String>['潮声密信'],
+          );
+          expect(
+            stage.directorState?.backstageError?.trim().isNotEmpty,
+            isTrue,
+          );
+          final rawAfterFail = await liveGateway.directorState(sid);
+          expect(
+            rawAfterFail.backstage.cueBox.map((c) => c.title).toList(),
+            <String>['潮声密信'],
+          );
+          expect(rawAfterFail.backstageError?.trim().isNotEmpty, isTrue);
+
+          // 3. 恢复后再次刷新成功：替换为新切口并清空 backstageError
+          mode = 'cues_v2';
+          expect(await stage.refreshDirectorCues(), isTrue);
+          expect(stage.directorState?.backstageError, isNull);
+          expect(
+            stage.directorState?.backstage.cueBox.map((c) => c.title).toList(),
+            <String>['码头钟鸣'],
+          );
         },
       );
     },

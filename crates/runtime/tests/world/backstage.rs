@@ -4,6 +4,10 @@ async fn view(f: &Fixture, sid: &Value) -> Value {
     f.q(json!({"type":"director_state","sessionId":sid})).await
 }
 
+fn refresh(sid: &Value) -> Value {
+    json!({"type":"refresh_director_cues","sessionId":sid})
+}
+
 fn cue(title: &str, turns: u8) -> Value {
     json!({"title":title,"opening":"旧账单露出一角。","core":"两人都说自己欠钱。","development":"各自拿出收据。","closing":"双方对账。","estimatedTurns":turns})
 }
@@ -279,6 +283,8 @@ async fn start_writer(f: &Fixture, sid: &Value) -> (http::Request, Value) {
     log.await.unwrap();
     let req = director_request(&writer).await;
     assert!(String::from_utf8_lossy(&req.body).contains("你是幕后编剧"));
+    let events = wait(f, &g, "director_backstage_updated").await;
+    assert_eq!(events.last().unwrap()["sessionId"], *sid);
     assert_eq!(view(f, sid).await["backstageRunning"], true);
     (req, g)
 }
@@ -308,7 +314,7 @@ async fn late_box_preserves_newer_arc_track_and_preview_even_on_a_frozen_head() 
     writer
         .reply("text/event-stream", box_reply().as_bytes())
         .await;
-    wait(&f, &g, "director_backstage_updated").await;
+    wait_writer_finished(&f, &g).await;
     let current = view(&f, sid).await;
     assert_eq!(current["backstageRunning"], false);
     let state = &current["backstage"];
@@ -375,7 +381,7 @@ async fn writer_obeys_mode_cadence_seed_window_and_front_selection() {
     writer
         .reply("text/event-stream", box_reply().as_bytes())
         .await;
-    wait(&f, &g, "director_backstage_updated").await;
+    wait_writer_finished(&f, &g).await;
     let initial = view(&f, sid).await;
     let cues = initial["backstage"]["cueBox"].as_array().unwrap();
     assert_eq!(cues.len(), 2);
@@ -407,7 +413,7 @@ async fn writer_obeys_mode_cadence_seed_window_and_front_selection() {
     for i in 1..=8 {
         let g = play(&f, sid).await;
         if i % 4 == 0 {
-            wait(&f, &g, "director_backstage_updated").await;
+            wait_writer_finished(&f, &g).await;
         }
         let snap = view(&f, sid).await;
         assert_eq!(snap["backstage"]["turnsSincePlan"], i % 4);
@@ -442,7 +448,7 @@ async fn track_detours_yield_after_two_and_manual_changes_invalidate_preview() {
     writer
         .reply("text/event-stream", box_reply().as_bytes())
         .await;
-    wait(&f, &g, "director_backstage_updated").await;
+    wait_writer_finished(&f, &g).await;
     let (url, log) = server(vec![
         script("等候"),
         scripted(&Value::Null, "advance"),
@@ -496,7 +502,7 @@ async fn stricter_view_and_old_floor_cow_do_not_reintroduce_omniscient_cues() {
     writer
         .reply("text/event-stream", box_reply().as_bytes())
         .await;
-    wait(&f, &g, "director_backstage_updated").await;
+    wait_writer_finished(&f, &g).await;
     let snap = view(&f, sid).await;
     let key = &snap["backstage"]["cueBox"][0]["id"];
     f.cmd(json!({"type":"update_director_arc","sessionId":sid,"activateCueId":key}))
@@ -543,7 +549,7 @@ async fn historian_filling_the_clock_wakes_the_writer_on_the_same_commit() {
     writer
         .reply("text/event-stream", box_reply().as_bytes())
         .await;
-    wait(&f, &g, "director_backstage_updated").await;
+    wait_writer_finished(&f, &g).await;
     f.cmd(
         json!({"type":"commit_cognition","sessionId":sid,"patch":{"threads":[
             {"title":"账单","clockKind":"event_pressure","pressureMax":2,"pressureDelta":1}
@@ -568,7 +574,7 @@ async fn historian_filling_the_clock_wakes_the_writer_on_the_same_commit() {
         profile(&f, &url, slot).await;
     }
     let g = play(&f, sid).await;
-    let events = wait(&f, &g, "director_backstage_updated").await;
+    let events = wait_writer_finished(&f, &g).await;
     assert!(events.iter().any(|e| e["type"] == "node_evolved"));
     let reqs = log.await.unwrap();
     assert!(reqs[2].contains("你是叙事史官"));
@@ -674,7 +680,7 @@ async fn strict_round_trip_keeps_strict_material_and_hides_omniscient_history() 
     writer
         .reply("text/event-stream", box_reply().as_bytes())
         .await;
-    wait(&f, &g, "director_backstage_updated").await;
+    wait_writer_finished(&f, &g).await;
     let cues = view(&f, sid).await;
     f.cmd(json!({"type":"update_director_arc","sessionId":sid,"activateCueId":cues["backstage"]["cueBox"][1]["id"]})).await;
     let before = f.cmd(json!({"type":"apply_directed_track","sessionId":sid,"track":{"title":"对账","steps":["看折痕"]}})).await;
@@ -696,7 +702,7 @@ async fn strict_round_trip_keeps_strict_material_and_hides_omniscient_history() 
         profile(&f, &url, role).await;
     }
     let g = play(&f, sid).await;
-    wait(&f, &g, "director_backstage_updated").await;
+    wait_writer_finished(&f, &g).await;
     assert!(log.await.unwrap()[2].contains("银钥的归属"));
     assert_eq!(
         view(&f, sid).await["backstage"]["omniscientArcTitles"],
@@ -853,6 +859,8 @@ async fn replace_pressure(delta: u32, bookmark: bool, later: bool) {
             json!({"type":"edit_node","sessionId":sid,"nodeId":n["id"],"content":"重新核对账单。"}),
         )
         .await;
+    assert_eq!(n["isOpening"], false);
+    assert_eq!(edited["isOpening"], false);
     assert_eq!(edited["id"] != n["id"], bookmark);
     f.cmd(backfill(sid, &edited)).await;
     log.await.unwrap();
@@ -865,6 +873,19 @@ async fn replace_pressure(delta: u32, bookmark: bool, later: bool) {
             .await;
         assert_eq!(view(&f, sid).await["clockThreads"][0]["pressure"], 2);
     }
+}
+
+#[tokio::test]
+async fn opening_survives_chronicle_backfill() {
+    let f = Fixture::new().await;
+    let s = setup(&f, true).await;
+    let (url, log) = server(vec![extraction(json!({}))]).await;
+    profile(&f, &url, "historian").await;
+    let opening = &f.story(&s).await[0];
+    assert_eq!(opening["isOpening"], true);
+    f.cmd(backfill(&s["id"], opening)).await;
+    assert_eq!(f.story(&s).await[0]["isOpening"], true);
+    log.await.unwrap();
 }
 
 #[tokio::test]
@@ -896,7 +917,7 @@ async fn automatic_two_turn_arc_uses_closing_on_second_turn() {
             model(json!({"cues":[cue("短弧",2)]})).as_bytes(),
         )
         .await;
-    wait(&f, &g, "director_backstage_updated").await;
+    wait_writer_finished(&f, &g).await;
     let key = &view(&f, sid).await["backstage"]["cueBox"][0]["id"];
     let (url, log) = server(vec![
         scripted(key, "advance"),
@@ -915,7 +936,7 @@ async fn automatic_two_turn_arc_uses_closing_on_second_turn() {
         "closing"
     );
     let g = play(&f, sid).await;
-    wait(&f, &g, "director_backstage_updated").await;
+    wait_writer_finished(&f, &g).await;
     assert!(log.await.unwrap()[3].contains("双方对账"));
     assert!(view(&f, sid).await["backstage"]["activeArc"].is_null());
 }
@@ -983,17 +1004,213 @@ async fn signal_crosses_continuations_and_survives_final_hook_and_interruption()
 }
 
 #[tokio::test]
+async fn regeneration_clears_writer_failure_received_during_generation() {
+    let f = Fixture::new().await;
+    let s = setup(&f, false).await;
+    let sid = &s["id"];
+    let (writer, first) = start_writer(&f, sid).await;
+    let server = http::Http::new().await;
+    for role in ["director", "chat"] {
+        profile(&f, &server.url, role).await;
+    }
+    let g = f
+        .cmd(json!({"type":"regenerate_last","sessionId":sid}))
+        .await;
+    director_request(&server)
+        .await
+        .reply("text/event-stream", script("重来").as_bytes())
+        .await;
+    let actor = director_request(&server).await;
+    writer
+        .reply("text/event-stream", model(json!({"cues":[]})).as_bytes())
+        .await;
+    wait_writer_finished(&f, &first).await;
+    assert!(view(&f, sid).await["backstageError"].is_string());
+    actor
+        .reply(
+            "text/event-stream",
+            sse(json!({"content":"新回复。"})).as_bytes(),
+        )
+        .await;
+    wait(&f, &g, "finished").await;
+    assert!(view(&f, sid).await["backstageError"].is_null());
+    director_request(&server)
+        .await
+        .reply("text/event-stream", box_reply().as_bytes())
+        .await;
+    idle(&f, sid).await;
+}
+
+#[tokio::test]
 async fn writer_notifies_after_empty_or_failed_response() {
     for response in [model(json!({"cues":[]})), model(json!({"unexpected":true}))] {
         let f = Fixture::new().await;
         let s = setup(&f, false).await;
         let sid = &s["id"];
         let (writer, g) = start_writer(&f, sid).await;
+        assert_eq!(
+            f.request("command", refresh(sid)).await["error"]["code"],
+            "director.backstage_busy"
+        );
         writer.reply("text/event-stream", response.as_bytes()).await;
-        wait(&f, &g, "director_backstage_updated").await;
+        wait_writer_finished(&f, &g).await;
         let snap = view(&f, sid).await;
         assert_eq!(snap["backstageRunning"], false);
         assert_eq!(snap["backstage"]["cueBox"], json!([]));
+        let reason = snap["backstageError"].as_str().unwrap();
+        assert!((1..=160).contains(&reason.chars().count()) && !reason.contains('\n'));
+        let story = f.story(&s).await;
+        f.cmd(json!({"type":"fork_branch","sessionId":sid,"nodeId":story[1]["id"],"name":"新场"}))
+            .await;
+        assert!(view(&f, sid).await["backstageError"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn refresh_preserves_box_on_failure_and_replaces_it_without_waiting_four_turns() {
+    let f = Fixture::new().await;
+    let s = setup(&f, false).await;
+    let sid = &s["id"];
+    let (writer, g) = start_writer(&f, sid).await;
+    writer
+        .reply("text/event-stream", box_reply().as_bytes())
+        .await;
+    wait_writer_finished(&f, &g).await;
+    let before = view(&f, sid).await;
+    assert_eq!(before["backstage"]["turnsSincePlan"], 0);
+    assert_eq!(before["clockThreads"], json!([]));
+    assert!(!before["backstage"]["cueBox"].as_array().unwrap().is_empty());
+    let director = http::Http::new().await;
+    profile(&f, &director.url, "director").await;
+    for code in ["provider.rate_limit", "director.empty_cues"] {
+        let (response, ()) = tokio::join!(f.request("command", refresh(sid)), async {
+            let req = director_request(&director).await;
+            if code == "provider.rate_limit" {
+                req.reply_status(
+                    "429 Too Many Requests",
+                    "text/plain\r\nRetry-After: 10",
+                    b"private",
+                )
+                .await;
+            } else {
+                req.reply(
+                    "text/event-stream",
+                    model(json!({"cues":[cue("", 2)]})).as_bytes(),
+                )
+                .await;
+            }
+        });
+        let error = &response["error"];
+        assert_eq!(error["code"], code);
+        if code == "provider.rate_limit" {
+            assert_eq!(error["httpStatus"], 429);
+            assert_eq!(error["retryAfterMs"], 10000);
+        }
+        let state = view(&f, sid).await;
+        assert_eq!(state["backstage"], before["backstage"]);
+        assert_eq!(state["backstageError"], error["message"]);
+        assert_eq!(state["backstageRunning"], false);
+    }
+    let (url, log) = server(vec![model(json!({"cues":[cue("启程", 1)]}))]).await;
+    profile(&f, &url, "director").await;
+    let refreshed = f.cmd(refresh(sid)).await;
+    assert!(log.await.unwrap()[0].contains("你是幕后编剧"));
+    assert_eq!(refreshed, view(&f, sid).await);
+    assert_eq!(refreshed["backstageRunning"], false);
+    assert!(refreshed["backstageError"].is_null());
+    let cues = &refreshed["backstage"]["cueBox"];
+    assert_eq!(cues.as_array().unwrap().len(), 1);
+    assert_eq!(cues[0]["title"], "启程");
+    let events = f.q(json!({"type":"events"})).await;
+    assert_eq!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["event"]["type"] == "director_backstage_updated"
+                && row["event"]["sessionId"] == *sid)
+            .count(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn refresh_checks_settings_and_accepts_an_explicit_unbound_model() {
+    let f = Fixture::new().await;
+    let s = setup(&f, false).await;
+    let sid = &s["id"];
+    let (url, log) = server(vec![box_reply()]).await;
+    profile(&f, &url, "chat").await;
+    for (enabled, mode, code) in [
+        (false, "director", "director.disabled"),
+        (true, "stagehand", "director.stagehand"),
+        (true, "director", "model.missing"),
+    ] {
+        f.cmd(json!({"type":"update_session","sessionId":sid,"enableDirector":enabled,"directorMode":mode})).await;
+        assert_eq!(
+            f.request("command", refresh(sid)).await["error"]["code"],
+            code
+        );
+        assert!(view(&f, sid).await["backstageError"].is_null());
+    }
+    let state = f
+        .cmd(json!({"type":"refresh_director_cues","sessionId":sid,"profileId":"chat"}))
+        .await;
+    assert!(log.await.unwrap()[0].contains("你是幕后编剧"));
+    assert!(!state["backstage"]["cueBox"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn refresh_rejects_duplicates_and_drops_stale_or_cancelled_results() {
+    for action in ["branch", "edit", "mode", "cancel"] {
+        let f = Fixture::new().await;
+        let s = setup(&f, false).await;
+        let sid = &s["id"];
+        let node = &f.story(&s).await[0]["id"];
+        let (url, log) = server(vec![box_reply()]).await;
+        profile(&f, &url, "director").await;
+        let before = f.cmd(refresh(sid)).await;
+        log.await.unwrap();
+        let director = http::Http::new().await;
+        profile(&f, &director.url, "director").await;
+        let (response, expected) = tokio::join!(f.request("command", refresh(sid)), async {
+            let req = director_request(&director).await;
+            assert_eq!(view(&f, sid).await["backstageRunning"], true);
+            assert_eq!(
+                f.request("command", refresh(sid)).await["error"]["code"],
+                "director.backstage_busy"
+            );
+            let op = match action {
+                "branch" => {
+                    json!({"type":"fork_branch","sessionId":sid,"nodeId":node,"name":"新场"})
+                }
+                "edit" => {
+                    json!({"type":"edit_node","sessionId":sid,"nodeId":node,"content":"地点已改。"})
+                }
+                "mode" => json!({"type":"update_session","sessionId":sid,"directorMode":"gentle"}),
+                _ => {
+                    let tasks = f.q(json!({"type":"list_active_tasks"})).await;
+                    assert_eq!(
+                        f.cmd(json!({"type":"cancel_task","taskId":tasks[0]["taskId"]}))
+                            .await,
+                        true
+                    );
+                    return before;
+                }
+            };
+            f.cmd(op).await;
+            let mut expected = view(&f, sid).await;
+            expected["backstageRunning"] = json!(false);
+            req.reply("text/event-stream", box_reply().as_bytes()).await;
+            expected
+        });
+        let code = if action == "cancel" {
+            "job.cancelled"
+        } else {
+            "generation.stale"
+        };
+        assert_eq!(response["error"]["code"], code, "{action}");
+        assert_eq!(view(&f, sid).await, expected, "{action}");
     }
 }
 
@@ -1006,7 +1223,7 @@ async fn editing_a_later_node_invalidates_inherited_cues_only_on_edited_path() {
     writer
         .reply("text/event-stream", box_reply().as_bytes())
         .await;
-    wait(&f, &g, "director_backstage_updated").await;
+    wait_writer_finished(&f, &g).await;
     let before = view(&f, sid).await;
     let n = f
         .cmd(json!({"type":"append_message","role":"user","sessionId":sid,"content":"进门。"}))

@@ -552,6 +552,9 @@ class _DirectorLogStripState extends State<DirectorLogStrip> {
     if (widget.brief.trackerSummary.isNotEmpty) {
       parts.add('${widget.brief.trackerSummary.length}轨道');
     }
+    if (widget.brief.degraded) {
+      parts.add('已降级');
+    }
     return parts.join(' · ');
   }
 
@@ -761,18 +764,26 @@ class DirectorPreviewCard extends StatefulWidget {
     required this.isLoading,
     required this.directorMode,
     this.result,
+    this.errorMessage,
+    this.previewInvalidated = false,
     this.pendingText,
     required this.onConfirm,
     required this.onReroll,
+    this.onRetryPreview,
+    this.onSkipPreview,
     required this.onCancel,
   });
 
   final bool isLoading;
   final sdk.DirectorMode directorMode;
   final sdk.DirectorPreviewResult? result;
+  final String? errorMessage;
+  final bool previewInvalidated;
   final String? pendingText;
   final ValueChanged<sdk.DirectorBriefPatch?> onConfirm;
   final ValueChanged<String?> onReroll;
+  final VoidCallback? onRetryPreview;
+  final VoidCallback? onSkipPreview;
   final VoidCallback onCancel;
 
   @override
@@ -824,6 +835,12 @@ class _DirectorPreviewCardState extends State<DirectorPreviewCard> {
     final editedAdjudication = _adjudicationController.text.trim();
     final focusChanged = !hideFocus && editedFocus != brief.dramaticFocus.trim();
     final adjChanged = editedAdjudication != brief.adjudication.trim();
+    if (widget.previewInvalidated) {
+      return sdk.DirectorBriefPatch(
+        dramaticFocus: hideFocus ? null : editedFocus,
+        adjudication: editedAdjudication,
+      );
+    }
     if (!focusChanged && !adjChanged) return null;
     return sdk.DirectorBriefPatch(
       dramaticFocus: focusChanged ? editedFocus : null,
@@ -834,12 +851,8 @@ class _DirectorPreviewCardState extends State<DirectorPreviewCard> {
   String? _buildAvoidSummary() {
     final parts = <String>[
       if (widget.directorMode != sdk.DirectorMode.stagehand)
-        _focusController.text.trim().isNotEmpty
-            ? _focusController.text.trim()
-            : (widget.result?.brief.dramaticFocus.trim() ?? ''),
-      _adjudicationController.text.trim().isNotEmpty
-          ? _adjudicationController.text.trim()
-          : (widget.result?.brief.adjudication.trim() ?? ''),
+        _focusController.text.trim(),
+      _adjudicationController.text.trim(),
     ].where((s) => s.isNotEmpty).toList(growable: false);
     if (parts.isEmpty) return null;
     return parts.join('；');
@@ -850,12 +863,75 @@ class _DirectorPreviewCardState extends State<DirectorPreviewCard> {
     final theme = VelaTheme.of(context);
 
     final pendingText = widget.pendingText?.trim();
-    if (widget.isLoading || widget.result == null) {
+    final errorMsg = widget.errorMessage?.trim();
+    final hasError = errorMsg != null && errorMsg.isNotEmpty;
+
+    if (widget.result == null) {
+      if (widget.isLoading || !hasError) {
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: VelaPaperCard(
+            key: const Key('vela_director_preview_loading'),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            borderRadius: VelaRadius.md,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: theme.teaGold,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        '导演准备台本中…',
+                        style: VelaTypography.ui(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: theme.inkSoft,
+                        ),
+                      ),
+                    ),
+                    VelaPillButton(
+                      key: const Key('vela_director_preview_cancel_loading'),
+                      label: '取消',
+                      size: VelaButtonSize.sm,
+                      variant: VelaButtonVariant.ghost,
+                      onPressed: widget.onCancel,
+                    ),
+                  ],
+                ),
+                if (pendingText != null && pendingText.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 6),
+                  Text(
+                    '待发内容：$pendingText',
+                    key: const Key('vela_director_preview_pending_text'),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: VelaTypography.ui(
+                      fontSize: 12,
+                      height: 1.35,
+                      color: theme.inkSoft,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      }
       return Padding(
         padding: const EdgeInsets.only(bottom: 8),
         child: VelaPaperCard(
-          key: const Key('vela_director_preview_loading'),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          key: const Key('vela_director_preview_error'),
+          padding: const EdgeInsets.all(12),
           borderRadius: VelaRadius.md,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -863,33 +939,33 @@ class _DirectorPreviewCardState extends State<DirectorPreviewCard> {
             children: <Widget>[
               Row(
                 children: <Widget>[
-                  SizedBox(
-                    width: 14,
-                    height: 14,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: theme.teaGold,
-                    ),
+                  Icon(
+                    Icons.error_outline_rounded,
+                    size: 15,
+                    color: theme.terracotta,
                   ),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      '导演准备台本中…',
+                      '导演预审失败',
                       style: VelaTypography.ui(
                         fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                        color: theme.inkSoft,
+                        fontWeight: FontWeight.w600,
+                        color: theme.ink,
                       ),
                     ),
                   ),
-                  VelaPillButton(
-                    key: const Key('vela_director_preview_cancel_loading'),
-                    label: '取消',
-                    size: VelaButtonSize.sm,
-                    variant: VelaButtonVariant.ghost,
-                    onPressed: widget.onCancel,
-                  ),
                 ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                errorMsg,
+                key: const Key('vela_director_preview_error_text'),
+                style: VelaTypography.ui(
+                  fontSize: 12,
+                  height: 1.35,
+                  color: theme.terracotta,
+                ),
               ),
               if (pendingText != null && pendingText.isNotEmpty) ...<Widget>[
                 const SizedBox(height: 6),
@@ -905,6 +981,49 @@ class _DirectorPreviewCardState extends State<DirectorPreviewCard> {
                   ),
                 ),
               ],
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  VelaPillButton(
+                    key: const Key('vela_director_preview_retry_btn'),
+                    label: '重试预审',
+                    icon: Icons.refresh_rounded,
+                    variant: VelaButtonVariant.primary,
+                    size: VelaButtonSize.sm,
+                    onPressed: widget.onRetryPreview == null
+                        ? null
+                        : () {
+                            VelaHaptics.selection();
+                            widget.onRetryPreview!();
+                          },
+                  ),
+                  if (widget.onSkipPreview != null)
+                    VelaPillButton(
+                      key: const Key('vela_director_preview_skip_btn'),
+                      label: '跳过预审直接开拍',
+                      icon: Icons.play_arrow_rounded,
+                      variant: VelaButtonVariant.secondary,
+                      size: VelaButtonSize.sm,
+                      onPressed: () {
+                        VelaHaptics.light();
+                        widget.onSkipPreview!();
+                      },
+                    ),
+                  VelaPillButton(
+                    key: const Key('vela_director_preview_cancel_error'),
+                    label: '取消',
+                    variant: VelaButtonVariant.ghost,
+                    size: VelaButtonSize.sm,
+                    onPressed: () {
+                      VelaHaptics.light();
+                      widget.onCancel();
+                    },
+                  ),
+                ],
+              ),
             ],
           ),
         ),
@@ -1117,22 +1236,26 @@ class _DirectorPreviewCardState extends State<DirectorPreviewCard> {
                       icon: Icons.play_arrow_rounded,
                       variant: VelaButtonVariant.primary,
                       size: VelaButtonSize.sm,
-                      onPressed: () {
-                        VelaHaptics.light();
-                        widget.onConfirm(_buildOverridePatch());
-                      },
+                      onPressed: widget.isLoading
+                          ? null
+                          : () {
+                              VelaHaptics.light();
+                              widget.onConfirm(_buildOverridePatch());
+                            },
                     ),
                     const SizedBox(width: 8),
                     VelaPillButton(
                       key: const Key('vela_director_preview_reroll_btn'),
-                      label: '换一版',
+                      label: widget.isLoading ? '换一版中…' : '换一版',
                       icon: Icons.refresh_rounded,
                       variant: VelaButtonVariant.secondary,
                       size: VelaButtonSize.sm,
-                      onPressed: () {
-                        VelaHaptics.selection();
-                        widget.onReroll(_buildAvoidSummary());
-                      },
+                      onPressed: widget.isLoading
+                          ? null
+                          : () {
+                              VelaHaptics.selection();
+                              widget.onReroll(_buildAvoidSummary());
+                            },
                     ),
                     const Spacer(),
                     VelaPillButton(
@@ -1147,6 +1270,60 @@ class _DirectorPreviewCardState extends State<DirectorPreviewCard> {
                     ),
                   ],
                 ),
+                if (hasError && !widget.isLoading) ...<Widget>[
+                  const SizedBox(height: 8),
+                  Row(
+                    key: const Key('vela_director_preview_reroll_error'),
+                    children: <Widget>[
+                      Icon(
+                        Icons.error_outline_rounded,
+                        size: 13.5,
+                        color: theme.terracotta,
+                      ),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Text(
+                          errorMsg,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: VelaTypography.ui(
+                            fontSize: 11.5,
+                            height: 1.35,
+                            color: theme.terracotta,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      MouseRegion(
+                        cursor: SystemMouseCursors.click,
+                        child: GestureDetector(
+                          key: const Key(
+                            'vela_director_preview_reroll_retry_btn',
+                          ),
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {
+                            VelaHaptics.selection();
+                            widget.onReroll(_buildAvoidSummary());
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 2,
+                            ),
+                            child: Text(
+                              '重试',
+                              style: VelaTypography.ui(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: theme.teaGold,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),

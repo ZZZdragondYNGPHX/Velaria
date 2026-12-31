@@ -341,23 +341,6 @@ pub fn apply_extraction(
                 .iter()
                 .any(|old| old.id == t.id && old.depth > node.depth)
         });
-        // Use story depth so earlier repairs count, while this turn's original
-        // extraction and any retries do not. world_path resolves CoW origins.
-        if !patch.threads.is_empty() {
-            let path = projection::world_path();
-            let mut previous = c.prepare_cached(&format!(
-                "{path} SELECT t.pressure FROM world_path p JOIN threads t ON t.commit_id=p.id
-                 WHERE p.story_depth < ?2 AND t.id=?3 ORDER BY p.depth DESC LIMIT 1"
-            ))?;
-            for thread in patch.threads.iter_mut().filter(|t| !t.id.is_empty()) {
-                thread.pressure_before_turn = Some(
-                    previous
-                        .query_row(params![commit, node.depth, thread.id], |row| row.get(0))
-                        .optional()?
-                        .unwrap_or_default(),
-                );
-            }
-        }
         projection::historical(c, s, Perspective::Director, &node.commit_id)?
     } else {
         live
@@ -370,6 +353,14 @@ pub fn apply_extraction(
     )
     .map_err(|reason| invalid(&reason))?;
     let elapsed_minutes = compiled.clock.elapsed_minutes;
+    let created_thread_ids = compiled
+        .patch
+        .threads
+        .iter()
+        .filter(|t| !state.threads.iter().any(|old| old.id == t.id))
+        .map(|t| t.id.clone())
+        .collect();
+    let invalidated_edge_ids = compiled.patch.invalidate_edge_ids.clone();
     let meta = persist(c, s, commit, compiled, Some(source), &all)?;
     let changed = c.total_changes() != before;
     let summary = ChronicleSummary {
@@ -380,7 +371,9 @@ pub fn apply_extraction(
         facts: meta.facts,
         trackers: meta.trackers,
         threads: meta.threads,
-        failed: false,
+        created_thread_ids,
+        invalidated_edge_ids,
+        ..Default::default()
     };
     c.execute(
         "UPDATE commits SET chronicle_json=? WHERE id=?",
@@ -427,13 +420,23 @@ fn retract_extraction(
             protected.insert(row.get::<_, String>(0)?);
         }
     }
+    // Later turns and manual revisions may still cite the original proof.
+    let updates = projection::updates_path(&path);
     let keep = encode(&protected)?;
-    c.execute(&format!("{path} INSERT INTO claim_changes
+    c.execute(&format!("{updates}, later AS (
+        SELECT id FROM active_updates WHERE story_depth>?4),
+        referenced AS (
+            SELECT value AS id FROM later p JOIN threads t ON t.commit_id=p.id,json_each(t.evidence_claim_ids)
+            UNION ALL SELECT b.claim_id FROM later p JOIN belief_revisions b ON b.commit_id=p.id
+            UNION ALL SELECT e.from_claim_id FROM later p JOIN claim_edges e ON e.commit_id=p.id
+            UNION ALL SELECT e.to_claim_id FROM later p JOIN claim_edges e ON e.commit_id=p.id)
+        INSERT INTO claim_changes
         SELECT ?1,f.id,'retract' FROM claims f WHERE f.valid_from_commit_id=?2
         AND f.id NOT IN (SELECT value FROM json_each(?3))
+        AND f.id NOT IN (SELECT id FROM referenced)
         AND EXISTS (SELECT 1 FROM evidence v WHERE v.target_kind IN ('claim','statement') AND v.target_id=f.id)
         AND NOT EXISTS (SELECT 1 FROM claim_changes d JOIN world_path p ON p.id=d.commit_id WHERE d.claim_id=f.id)"),
-        params![commit, previous,keep])?;
+        params![commit, previous, keep, depth])?;
     c.execute(
         "INSERT INTO claim_edge_changes SELECT ?1,id,'retract' FROM claim_edges WHERE commit_id=?2
         AND NOT EXISTS (SELECT 1 FROM json_each(?3) WHERE value IN (from_claim_id,to_claim_id))",
@@ -463,21 +466,17 @@ struct ChronicleSummary {
     facts: u32,
     trackers: u32,
     threads: u32,
+    created_thread_ids: Vec<String>,
+    invalidated_edge_ids: Vec<String>,
     failed: bool,
+    chronicle_error: Option<String>,
 }
 
-pub fn backfill_failed(c: &Connection, s: &Session, node: &mut StoryNode) -> Result<()> {
-    if !story::shared(c, s, node)?
-        && previous_extraction(c, &story::head(c, s)?, node.depth)?.is_none()
-    {
-        node.meta.chronicle_status = Some("failed".into());
-        return save_meta(c, &node.id, &node.meta);
-    }
-    // Keep the source node ID and the previous successful result immutable.
-    let commit = revision(c, s)?;
+pub fn extraction_failed(c: &Connection, commit: &str, depth: i64, reason: &str) -> Result<()> {
     let summary = ChronicleSummary {
-        depth: node.depth,
+        depth,
         failed: true,
+        chronicle_error: Some(reason.to_owned()),
         ..Default::default()
     };
     c.execute(
@@ -515,13 +514,18 @@ pub fn project_backfills(c: &Connection, head: &str, nodes: &mut [StoryNode]) ->
             continue;
         }
         if summary.failed {
-            failed.insert(n.depth);
-            meta.chronicle_status = Some("failed".into());
+            if failed.insert(n.depth) {
+                meta.chronicle_error = summary.chronicle_error;
+                meta.chronicle_status = Some("failed".into());
+            }
             continue;
         }
         seen.insert(n.depth);
         let user: Option<String> = row.get(1)?;
         let matches = summary.digest == fingerprint(&n.content, user.as_deref());
+        if !failed.contains(&n.depth) {
+            meta.chronicle_error = None;
+        }
         if matches || !failed.contains(&n.depth) {
             meta.chronicle_status = Some(if matches { "done" } else { "stale" }.into());
         }

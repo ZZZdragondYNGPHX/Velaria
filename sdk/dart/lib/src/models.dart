@@ -1207,6 +1207,7 @@ sealed class Command {
     'create_session' => CommandCreateSession.fromJson(json),
     'update_session' => CommandUpdateSession.fromJson(json),
     'delete_session' => CommandDeleteSession.fromJson(json),
+    'refresh_director_cues' => CommandRefreshDirectorCues.fromJson(json),
     'confer_director' => CommandConferDirector.fromJson(json),
     'apply_directed_track' => CommandApplyDirectedTrack.fromJson(json),
     'roll_instant_cue' => CommandRollInstantCue.fromJson(json),
@@ -1218,6 +1219,7 @@ sealed class Command {
     'next_turn' => CommandNextTurn.fromJson(json),
     'stop_generation' => CommandStopGeneration.fromJson(json),
     'regenerate_last' => CommandRegenerateLast.fromJson(json),
+    'select_reply_variant' => CommandSelectReplyVariant.fromJson(json),
     'delete_from_node' => CommandDeleteFromNode.fromJson(json),
     'edit_node' => CommandEditNode.fromJson(json),
     'append_message' => CommandAppendMessage.fromJson(json),
@@ -2410,18 +2412,22 @@ final class CommandAdvanceThread extends Command {
 }
 
 final class CommandBackfillChronicle extends Command {
+  final bool force;
   final String nodeId;
   final String sessionId;
   const CommandBackfillChronicle({
+    this.force = false,
     required this.nodeId,
     required this.sessionId,
   });
   factory CommandBackfillChronicle.fromJson(Map<String, Object?> json) =>
       CommandBackfillChronicle(
+        force: json['force'] == null ? false : json['force'] as bool,
         nodeId: json['nodeId'] as String,
         sessionId: json['sessionId'] as String,
       );
   Map<String, Object?> toJson() => {
+    'force': _encode(force),
     'nodeId': _encode(nodeId),
     'sessionId': _encode(sessionId),
     'type': "backfill_chronicle",
@@ -2924,6 +2930,22 @@ final class CommandDeleteSession extends Command {
   };
 }
 
+final class CommandRefreshDirectorCues extends Command {
+  final String? profileId;
+  final String sessionId;
+  const CommandRefreshDirectorCues({this.profileId, required this.sessionId});
+  factory CommandRefreshDirectorCues.fromJson(Map<String, Object?> json) =>
+      CommandRefreshDirectorCues(
+        profileId: json['profileId'] as String?,
+        sessionId: json['sessionId'] as String,
+      );
+  Map<String, Object?> toJson() => {
+    'profileId': _encode(profileId),
+    'sessionId': _encode(sessionId),
+    'type': "refresh_director_cues",
+  };
+}
+
 final class CommandConferDirector extends Command {
   final List<DirectorChatTurn> history;
   final String message;
@@ -3033,6 +3055,7 @@ final class CommandPreviewDirector extends Command {
   final String? guidance;
   final String? profileId;
   final bool regenerate;
+  final bool retryPendingUser;
   final String sessionId;
   const CommandPreviewDirector({
     this.avoidSummary,
@@ -3040,6 +3063,7 @@ final class CommandPreviewDirector extends Command {
     this.guidance,
     this.profileId,
     this.regenerate = false,
+    this.retryPendingUser = false,
     required this.sessionId,
   });
   factory CommandPreviewDirector.fromJson(Map<String, Object?> json) =>
@@ -3051,6 +3075,9 @@ final class CommandPreviewDirector extends Command {
         regenerate: json['regenerate'] == null
             ? false
             : json['regenerate'] as bool,
+        retryPendingUser: json['retryPendingUser'] == null
+            ? false
+            : json['retryPendingUser'] as bool,
         sessionId: json['sessionId'] as String,
       );
   Map<String, Object?> toJson() => {
@@ -3059,6 +3086,7 @@ final class CommandPreviewDirector extends Command {
     'guidance': _encode(guidance),
     'profileId': _encode(profileId),
     'regenerate': _encode(regenerate),
+    'retryPendingUser': _encode(retryPendingUser),
     'sessionId': _encode(sessionId),
     'type': "preview_director",
   };
@@ -3175,11 +3203,13 @@ final class CommandNextTurn extends Command {
   final DirectorBriefPatch? directorBriefOverride;
   final String? directorPreviewId;
   final String? profileId;
+  final bool retryPendingUser;
   final String sessionId;
   const CommandNextTurn({
     this.directorBriefOverride,
     this.directorPreviewId,
     this.profileId,
+    this.retryPendingUser = false,
     required this.sessionId,
   });
   factory CommandNextTurn.fromJson(Map<String, Object?> json) =>
@@ -3191,12 +3221,16 @@ final class CommandNextTurn extends Command {
               ),
         directorPreviewId: json['directorPreviewId'] as String?,
         profileId: json['profileId'] as String?,
+        retryPendingUser: json['retryPendingUser'] == null
+            ? false
+            : json['retryPendingUser'] as bool,
         sessionId: json['sessionId'] as String,
       );
   Map<String, Object?> toJson() => {
     'directorBriefOverride': _encode(directorBriefOverride),
     'directorPreviewId': _encode(directorPreviewId),
     'profileId': _encode(profileId),
+    'retryPendingUser': _encode(retryPendingUser),
     'sessionId': _encode(sessionId),
     'type': "next_turn",
   };
@@ -3250,6 +3284,25 @@ final class CommandRegenerateLast extends Command {
     'profileId': _encode(profileId),
     'sessionId': _encode(sessionId),
     'type': "regenerate_last",
+  };
+}
+
+final class CommandSelectReplyVariant extends Command {
+  final String nodeId;
+  final String sessionId;
+  const CommandSelectReplyVariant({
+    required this.nodeId,
+    required this.sessionId,
+  });
+  factory CommandSelectReplyVariant.fromJson(Map<String, Object?> json) =>
+      CommandSelectReplyVariant(
+        nodeId: json['nodeId'] as String,
+        sessionId: json['sessionId'] as String,
+      );
+  Map<String, Object?> toJson() => {
+    'nodeId': _encode(nodeId),
+    'sessionId': _encode(sessionId),
+    'type': "select_reply_variant",
   };
 }
 
@@ -4059,6 +4112,7 @@ final class DirectorPreviewResult {
 
 final class DirectorStateView {
   final DirectorBackstage backstage;
+  final String? backstageError;
   final bool backstageRunning;
   final List<Thread> clockThreads;
   const DirectorStateView({
@@ -4073,6 +4127,7 @@ final class DirectorStateView {
       sourceCommitId: "",
       turnsSincePlan: 0,
     ),
+    this.backstageError,
     this.backstageRunning = false,
     this.clockThreads = const [],
   });
@@ -4091,6 +4146,7 @@ final class DirectorStateView {
                 turnsSincePlan: 0,
               )
             : DirectorBackstage.fromJson(_jsonObject(json['backstage'])),
+        backstageError: json['backstageError'] as String?,
         backstageRunning: json['backstageRunning'] == null
             ? false
             : json['backstageRunning'] as bool,
@@ -4102,6 +4158,7 @@ final class DirectorStateView {
       );
   Map<String, Object?> toJson() => {
     'backstage': _encode(backstage),
+    'backstageError': _encode(backstageError),
     'backstageRunning': _encode(backstageRunning),
     'clockThreads': _encode(clockThreads),
   };
@@ -4221,17 +4278,29 @@ final class EpistemicRift {
 final class ApiError {
   final String code;
   final String? details;
+  final int? httpStatus;
   final String message;
-  const ApiError({required this.code, this.details, required this.message});
+  final int? retryAfterMs;
+  const ApiError({
+    required this.code,
+    this.details,
+    this.httpStatus,
+    required this.message,
+    this.retryAfterMs,
+  });
   factory ApiError.fromJson(Map<String, Object?> json) => ApiError(
     code: json['code'] as String,
     details: json['details'] as String?,
+    httpStatus: json['httpStatus'] as int?,
     message: json['message'] as String,
+    retryAfterMs: json['retryAfterMs'] as int?,
   );
   Map<String, Object?> toJson() => {
     'code': _encode(code),
     'details': _encode(details),
+    'httpStatus': _encode(httpStatus),
     'message': _encode(message),
+    'retryAfterMs': _encode(retryAfterMs),
   };
 }
 
@@ -6219,54 +6288,9 @@ final class NaiSamplingParams {
   };
 }
 
-enum NarrativeLength {
-  adaptive('adaptive'),
-  concise('concise'),
-  medium('medium'),
-  detailed('detailed');
-
-  const NarrativeLength(this.value);
-  final String value;
-  String toJson() => value;
-  static NarrativeLength fromJson(String value) => values.firstWhere(
-    (item) => item.value == value,
-    orElse: () => throw FormatException('Unknown NarrativeLength: $value'),
-  );
-}
-
-enum NarrativePace {
-  adaptive('adaptive'),
-  slow('slow'),
-  standard('standard'),
-  fast('fast');
-
-  const NarrativePace(this.value);
-  final String value;
-  String toJson() => value;
-  static NarrativePace fromJson(String value) => values.firstWhere(
-    (item) => item.value == value,
-    orElse: () => throw FormatException('Unknown NarrativePace: $value'),
-  );
-}
-
-enum NarrativePov {
-  auto('auto'),
-  firstPerson('first_person'),
-  secondPerson('second_person'),
-  thirdPerson('third_person');
-
-  const NarrativePov(this.value);
-  final String value;
-  String toJson() => value;
-  static NarrativePov fromJson(String value) => values.firstWhere(
-    (item) => item.value == value,
-    orElse: () => throw FormatException('Unknown NarrativePov: $value'),
-  );
-}
-
 final class NarrativeStyle {
+  final List<StyleAxis> axes;
   final List<StyleBlock> blocks;
-  final StyleControls controls;
   final int? deletedAt;
   final String? group;
   final String id;
@@ -6275,13 +6299,8 @@ final class NarrativeStyle {
   final String name;
   final String summary;
   const NarrativeStyle({
+    this.axes = const [],
     this.blocks = const [],
-    this.controls = const StyleControls(
-      agency: PlayerAgency.strict,
-      length: NarrativeLength.adaptive,
-      pace: NarrativePace.adaptive,
-      pov: NarrativePov.auto,
-    ),
     this.deletedAt,
     this.group,
     this.id = "",
@@ -6291,19 +6310,16 @@ final class NarrativeStyle {
     this.summary = "",
   });
   factory NarrativeStyle.fromJson(Map<String, Object?> json) => NarrativeStyle(
+    axes: json['axes'] == null
+        ? const []
+        : (json['axes'] as List)
+              .map((item) => StyleAxis.fromJson(_jsonObject(item)))
+              .toList(growable: false),
     blocks: json['blocks'] == null
         ? const []
         : (json['blocks'] as List)
               .map((item) => StyleBlock.fromJson(_jsonObject(item)))
               .toList(growable: false),
-    controls: json['controls'] == null
-        ? const StyleControls(
-            agency: PlayerAgency.strict,
-            length: NarrativeLength.adaptive,
-            pace: NarrativePace.adaptive,
-            pov: NarrativePov.auto,
-          )
-        : StyleControls.fromJson(_jsonObject(json['controls'])),
     deletedAt: json['deletedAt'] as int?,
     group: json['group'] as String?,
     id: json['id'] == null ? "" : json['id'] as String,
@@ -6315,8 +6331,8 @@ final class NarrativeStyle {
     summary: json['summary'] == null ? "" : json['summary'] as String,
   );
   Map<String, Object?> toJson() => {
+    'axes': _encode(axes),
     'blocks': _encode(blocks),
-    'controls': _encode(controls),
     'deletedAt': _encode(deletedAt),
     'group': _encode(group),
     'id': _encode(id),
@@ -6329,6 +6345,7 @@ final class NarrativeStyle {
 
 final class NodeMeta {
   final List<PassageCard> cards;
+  final String? chronicleError;
   final String? chronicleStatus;
   final List<DiceRoll> dice;
   final DirectorBrief? director;
@@ -6341,6 +6358,7 @@ final class NodeMeta {
   final int trackers;
   const NodeMeta({
     this.cards = const [],
+    this.chronicleError,
     this.chronicleStatus,
     this.dice = const [],
     this.director,
@@ -6358,6 +6376,7 @@ final class NodeMeta {
         : (json['cards'] as List)
               .map((item) => PassageCard.fromJson(_jsonObject(item)))
               .toList(growable: false),
+    chronicleError: json['chronicleError'] as String?,
     chronicleStatus: json['chronicleStatus'] as String?,
     dice: json['dice'] == null
         ? const []
@@ -6391,6 +6410,7 @@ final class NodeMeta {
   );
   Map<String, Object?> toJson() => {
     'cards': _encode(cards),
+    'chronicleError': _encode(chronicleError),
     'chronicleStatus': _encode(chronicleStatus),
     'dice': _encode(dice),
     'director': _encode(director),
@@ -6645,20 +6665,6 @@ enum Perspective {
   static Perspective fromJson(String value) => values.firstWhere(
     (item) => item.value == value,
     orElse: () => throw FormatException('Unknown Perspective: $value'),
-  );
-}
-
-enum PlayerAgency {
-  strict('strict'),
-  lightMirror('light_mirror'),
-  coWrite('co_write');
-
-  const PlayerAgency(this.value);
-  final String value;
-  String toJson() => value;
-  static PlayerAgency fromJson(String value) => values.firstWhere(
-    (item) => item.value == value,
-    orElse: () => throw FormatException('Unknown PlayerAgency: $value'),
   );
 }
 
@@ -7179,6 +7185,7 @@ sealed class Query {
     'list_sessions' => QueryListSessions.fromJson(json),
     'get_session' => QueryGetSession.fromJson(json),
     'story' => QueryStory.fromJson(json),
+    'list_reply_variants' => QueryListReplyVariants.fromJson(json),
     'refs' => QueryRefs.fromJson(json),
     'events' => QueryEvents.fromJson(json),
     'asset_info' => QueryAssetInfo.fromJson(json),
@@ -7925,6 +7932,17 @@ final class QueryStory extends Query {
   };
 }
 
+final class QueryListReplyVariants extends Query {
+  final String sessionId;
+  const QueryListReplyVariants({required this.sessionId});
+  factory QueryListReplyVariants.fromJson(Map<String, Object?> json) =>
+      QueryListReplyVariants(sessionId: json['sessionId'] as String);
+  Map<String, Object?> toJson() => {
+    'sessionId': _encode(sessionId),
+    'type': "list_reply_variants",
+  };
+}
+
 final class QueryRefs extends Query {
   final RefKind? kind;
   final Page page;
@@ -8280,6 +8298,68 @@ enum RenderMode {
     (item) => item.value == value,
     orElse: () => throw FormatException('Unknown RenderMode: $value'),
   );
+}
+
+final class ReplyVariant {
+  final String commitId;
+  final int createdAt;
+  final FinishReason? finishReason;
+  final String? modelName;
+  final String nodeId;
+  final String preview;
+  const ReplyVariant({
+    required this.commitId,
+    required this.createdAt,
+    this.finishReason,
+    this.modelName,
+    required this.nodeId,
+    required this.preview,
+  });
+  factory ReplyVariant.fromJson(Map<String, Object?> json) => ReplyVariant(
+    commitId: json['commitId'] as String,
+    createdAt: json['createdAt'] as int,
+    finishReason: json['finishReason'] == null
+        ? null
+        : FinishReason.fromJson(json['finishReason'] as String),
+    modelName: json['modelName'] as String?,
+    nodeId: json['nodeId'] as String,
+    preview: json['preview'] as String,
+  );
+  Map<String, Object?> toJson() => {
+    'commitId': _encode(commitId),
+    'createdAt': _encode(createdAt),
+    'finishReason': _encode(finishReason),
+    'modelName': _encode(modelName),
+    'nodeId': _encode(nodeId),
+    'preview': _encode(preview),
+  };
+}
+
+final class ReplyVariants {
+  final int activeIndex;
+  final String? activeNodeId;
+  final String? parentCommitId;
+  final List<ReplyVariant> variants;
+  const ReplyVariants({
+    required this.activeIndex,
+    this.activeNodeId,
+    this.parentCommitId,
+    required this.variants,
+  });
+  factory ReplyVariants.fromJson(Map<String, Object?> json) => ReplyVariants(
+    activeIndex: json['activeIndex'] as int,
+    activeNodeId: json['activeNodeId'] as String?,
+    parentCommitId: json['parentCommitId'] as String?,
+    variants: (json['variants'] as List)
+        .map((item) => ReplyVariant.fromJson(_jsonObject(item)))
+        .toList(growable: false),
+  );
+  Map<String, Object?> toJson() => {
+    'activeIndex': _encode(activeIndex),
+    'activeNodeId': _encode(activeNodeId),
+    'parentCommitId': _encode(parentCommitId),
+    'variants': _encode(variants),
+  };
 }
 
 sealed class Request {
@@ -9670,6 +9750,7 @@ final class StoryNode {
   final int createdAt;
   final int depth;
   final String id;
+  final bool isOpening;
   final NodeMeta meta;
   final String? modelName;
   final StoryRole role;
@@ -9683,8 +9764,10 @@ final class StoryNode {
     required this.createdAt,
     required this.depth,
     required this.id,
+    this.isOpening = false,
     this.meta = const NodeMeta(
       cards: const [],
+      chronicleError: null,
       chronicleStatus: null,
       dice: const [],
       director: null,
@@ -9709,9 +9792,11 @@ final class StoryNode {
     createdAt: json['createdAt'] as int,
     depth: json['depth'] as int,
     id: json['id'] as String,
+    isOpening: json['isOpening'] == null ? false : json['isOpening'] as bool,
     meta: json['meta'] == null
         ? const NodeMeta(
             cards: const [],
+            chronicleError: null,
             chronicleStatus: null,
             dice: const [],
             director: null,
@@ -9737,6 +9822,7 @@ final class StoryNode {
     'createdAt': _encode(createdAt),
     'depth': _encode(depth),
     'id': _encode(id),
+    'isOpening': _encode(isOpening),
     'meta': _encode(meta),
     'modelName': _encode(modelName),
     'role': _encode(role),
@@ -9860,6 +9946,61 @@ final class SttProfile {
   };
 }
 
+final class StyleAxis {
+  final String id;
+  final String label;
+  final List<StyleAxisOption> options;
+  final String selected;
+  const StyleAxis({
+    this.id = "",
+    this.label = "",
+    this.options = const [],
+    this.selected = "",
+  });
+  factory StyleAxis.fromJson(Map<String, Object?> json) => StyleAxis(
+    id: json['id'] == null ? "" : json['id'] as String,
+    label: json['label'] == null ? "" : json['label'] as String,
+    options: json['options'] == null
+        ? const []
+        : (json['options'] as List)
+              .map((item) => StyleAxisOption.fromJson(_jsonObject(item)))
+              .toList(growable: false),
+    selected: json['selected'] == null ? "" : json['selected'] as String,
+  );
+  Map<String, Object?> toJson() => {
+    'id': _encode(id),
+    'label': _encode(label),
+    'options': _encode(options),
+    'selected': _encode(selected),
+  };
+}
+
+final class StyleAxisOption {
+  final String anchor;
+  final String content;
+  final String id;
+  final String label;
+  const StyleAxisOption({
+    this.anchor = "",
+    this.content = "",
+    this.id = "",
+    this.label = "",
+  });
+  factory StyleAxisOption.fromJson(Map<String, Object?> json) =>
+      StyleAxisOption(
+        anchor: json['anchor'] == null ? "" : json['anchor'] as String,
+        content: json['content'] == null ? "" : json['content'] as String,
+        id: json['id'] == null ? "" : json['id'] as String,
+        label: json['label'] == null ? "" : json['label'] as String,
+      );
+  Map<String, Object?> toJson() => {
+    'anchor': _encode(anchor),
+    'content': _encode(content),
+    'id': _encode(id),
+    'label': _encode(label),
+  };
+}
+
 final class StyleBlock {
   final String content;
   final bool enabled;
@@ -9886,10 +10027,20 @@ final class StyleBlock {
 }
 
 final class StyleCatalog {
+  final List<StyleAxis> axes;
   final List<StyleComponent> components;
   final List<NarrativeStyle> recipes;
-  const StyleCatalog({this.components = const [], this.recipes = const []});
+  const StyleCatalog({
+    this.axes = const [],
+    this.components = const [],
+    this.recipes = const [],
+  });
   factory StyleCatalog.fromJson(Map<String, Object?> json) => StyleCatalog(
+    axes: json['axes'] == null
+        ? const []
+        : (json['axes'] as List)
+              .map((item) => StyleAxis.fromJson(_jsonObject(item)))
+              .toList(growable: false),
     components: json['components'] == null
         ? const []
         : (json['components'] as List)
@@ -9902,6 +10053,7 @@ final class StyleCatalog {
               .toList(growable: false),
   );
   Map<String, Object?> toJson() => {
+    'axes': _encode(axes),
     'components': _encode(components),
     'recipes': _encode(recipes),
   };
@@ -9939,39 +10091,6 @@ final class StyleComponent {
     'recommended': _encode(recommended),
     'summary': _encode(summary),
     'title': _encode(title),
-  };
-}
-
-final class StyleControls {
-  final PlayerAgency agency;
-  final NarrativeLength length;
-  final NarrativePace pace;
-  final NarrativePov pov;
-  const StyleControls({
-    this.agency = PlayerAgency.strict,
-    this.length = NarrativeLength.adaptive,
-    this.pace = NarrativePace.adaptive,
-    this.pov = NarrativePov.auto,
-  });
-  factory StyleControls.fromJson(Map<String, Object?> json) => StyleControls(
-    agency: json['agency'] == null
-        ? PlayerAgency.strict
-        : PlayerAgency.fromJson(json['agency'] as String),
-    length: json['length'] == null
-        ? NarrativeLength.adaptive
-        : NarrativeLength.fromJson(json['length'] as String),
-    pace: json['pace'] == null
-        ? NarrativePace.adaptive
-        : NarrativePace.fromJson(json['pace'] as String),
-    pov: json['pov'] == null
-        ? NarrativePov.auto
-        : NarrativePov.fromJson(json['pov'] as String),
-  );
-  Map<String, Object?> toJson() => {
-    'agency': _encode(agency),
-    'length': _encode(length),
-    'pace': _encode(pace),
-    'pov': _encode(pov),
   };
 }
 

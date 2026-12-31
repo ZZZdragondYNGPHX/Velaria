@@ -1,14 +1,6 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
-fn usage(trace: &Trace, u: ai::TokenUsage) {
-    let ratio = 100. * u.cached_tokens as f64 / u.input_tokens.max(1) as f64;
-    trace.info(&format!(
-        "TokenUsage input={} cached={} cache_write={} output={} thinking={} 命中率={ratio:.1}%",
-        u.input_tokens, u.cached_tokens, u.cache_write_tokens, u.output_tokens, u.thinking_tokens
-    ));
-}
-
 // Tool output is itself a JSON string inside the next request.
 fn result_cost(text: &str) -> usize {
     json!(text).to_string().chars().count() - 2
@@ -74,7 +66,35 @@ pub(super) fn bounded_result(mut value: Value, limit: usize) -> String {
 pub(super) enum ReplyKind {
     Send,
     NextTurn,
+    RetryPendingUser,
     Regenerate,
+}
+
+impl ReplyKind {
+    pub(super) fn next(retry_pending_user: bool) -> Self {
+        if retry_pending_user {
+            Self::RetryPendingUser
+        } else {
+            Self::NextTurn
+        }
+    }
+
+    pub(super) fn resolve(self, c: &storage::Connection, head: &str) -> storage::Result<Self> {
+        if self == Self::RetryPendingUser && !story::last_is_user(c, head)? {
+            return Ok(Self::NextTurn);
+        }
+        Ok(self)
+    }
+
+    pub(super) fn prompt_input(self, new_id: Option<&str>) -> story::PromptInput<'_> {
+        match new_id {
+            Some(id) => story::PromptInput::New(id),
+            None if matches!(self, Self::Regenerate | Self::RetryPendingUser) => {
+                story::PromptInput::Existing
+            }
+            None => story::PromptInput::None,
+        }
+    }
 }
 
 pub(super) struct Reply {
@@ -88,6 +108,9 @@ pub(super) struct Reply {
 }
 
 pub(super) fn direction(kind: ReplyKind, guidance: Option<String>) -> String {
+    if kind == ReplyKind::RetryPendingUser {
+        return String::new();
+    }
     let guidance = guidance.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if kind == ReplyKind::NextTurn {
         let mut text =
@@ -301,7 +324,8 @@ impl Engine {
         let director_state = self.director.clone();
         let mut turn = task
             .write(move |c| {
-                let (mut session, _) = story::current_reply(c, &expected, &previous)?;
+                let (mut session, head) = story::current_reply(c, &expected, &previous)?;
+                let kind = kind.resolve(c, &head)?;
                 let brief = direction(kind, guidance);
                 let director = director_state.consume(
                     c,
@@ -335,11 +359,7 @@ impl Engine {
                     projection::actor_view(&session),
                     String::new(),
                     &parent,
-                    match current_input.as_deref() {
-                        Some(id) => story::PromptInput::New(id),
-                        None if regenerate => story::PromptInput::Regenerate,
-                        None => story::PromptInput::None,
-                    },
+                    kind.prompt_input(current_input.as_deref()),
                 )?;
                 let radar = if plan.director.is_some() {
                     provider.clear_profile_tools()?;
@@ -402,6 +422,7 @@ impl Engine {
         {
             return Err(ai::cancelled());
         }
+        self.director.backstage_errors.lock().unwrap().remove(&sid);
         let cursor = self.bus.publish(Event::Started {
             pseudo_stream: turn.provider.profile().stream_mode == StreamMode::PseudoStream,
             session_id: sid.clone(),
@@ -579,9 +600,7 @@ impl Engine {
             let control = if let Some(error) = result.as_ref().err().or(out.interruption.as_ref()) {
                 ctx.recover(error, &out.content, states, &mut out.pending)
                     .await?
-            } else if out.content.trim().is_empty()
-                && out.tools.meta.finish_reason == Some(FinishReason::ContentFilter)
-            {
+            } else if out.tools.meta.finish_reason == Some(FinishReason::ContentFilter) {
                 None
             } else {
                 let previous = turn
@@ -774,6 +793,7 @@ impl Engine {
         }
         let recall = trace.child(Category::Cognition);
         let (mut ranked, cache) = tokio::select! {biased;_=cancel.cancelled()=>return Err(ai::cancelled()),r=recall.scope(self.ranked(plan, task, false, &recall))=>r?};
+        let recall_duration = recall.elapsed();
         if plan.director.is_some() {
             if turn.director.is_none() {
                 let scene = director::Scene {
@@ -823,8 +843,11 @@ impl Engine {
         // Freeze the static hook once. The fixed reservation includes the scene
         // envelope and the maximum anchor, independent of this turn's axes.
         if !contributions.prefix.is_empty() {
-            let (mut reserved, _) =
-                plan.assemble(RecallXRay::default(), &"x".repeat(120), &turn.brief);
+            let (mut reserved, _) = plan.assemble(
+                RecallXRay::default(),
+                &"x".repeat(STYLE_TAIL_ANCHOR_MAX_CHARS),
+                &turn.brief,
+            );
             reserved.extend_from_slice(&tail);
             let room = limit.saturating_sub(turn.provider.input_chars(&reserved, &[])? + 2);
             let prefix = &mut contributions.prefix;
@@ -923,7 +946,7 @@ impl Engine {
             ray = ranked.clone();
             ray.budget = (selected.used as usize).saturating_sub(used - limit) as u32;
         };
-        plan.log_recall(&recall, &selected, cache);
+        recall.info_with_duration(&plan.recall_summary(&selected, cache), recall_duration);
         out.recall = Some(selected);
         let mut exchanges = vec![];
         let mut seen = std::collections::HashSet::new();
@@ -1091,7 +1114,7 @@ impl Engine {
                     }
                     Ok(None) => break,
                     Err(error) => {
-                        usage(&request, stream.usage());
+                        request.usage(stream.usage());
                         if error.error.code == "job.cancelled" || cancel.is_cancelled() {
                             return Err(ai::cancelled());
                         }
@@ -1140,7 +1163,7 @@ impl Engine {
                     break;
                 }
             }
-            usage(&request, stream.usage());
+            request.usage(stream.usage());
             let reason = stream.finish_reason();
             let mut assistant = stream.into_message();
             if matches!(
@@ -1320,7 +1343,8 @@ impl Engine {
         let session = turn.session.clone();
         let version = turn.edit_version;
         let radar = turn.radar.clone();
-        let interrupted = out.interruption.is_some();
+        let interrupted = out.interruption.is_some()
+            || out.tools.meta.finish_reason == Some(FinishReason::ContentFilter);
         let recall = out.recall.take().map(|ray| {
             let window = turn.plan.window(&ray);
             (ray, window)
@@ -1361,7 +1385,7 @@ impl Engine {
                     }
                     return Err(Error::new("generation.empty", "模型没有返回正文。").into());
                 }
-                let settle = !stopped && out.interruption.is_none();
+                let settle = !stopped && !interrupted;
                 let (mut s, live_head) = story::current_reply(c, &turn.session, &turn.head)?;
                 if story::edit_version(c, &s)? != turn.edit_version {
                     return Err(
@@ -1512,6 +1536,15 @@ impl Engine {
                 ))
             })
             .await?;
+        if node.is_some() {
+            let mut errors = self.director.backstage_errors.lock().unwrap();
+            if errors
+                .get(&session.id)
+                .is_some_and(|(branch, _)| *branch == session.active_branch_ref_id)
+            {
+                errors.remove(&session.id);
+            }
+        }
         task.bus.commit_kv_changed(&session.id, plugins);
         if !stopped && !interrupted && node.is_some() {
             self.director.settled(&session.id, radar);

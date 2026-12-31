@@ -75,42 +75,96 @@ impl Message {
         }
     }
 }
+
+pub const STYLE_TAIL_ANCHOR_MAX_CHARS: usize = 160;
+
+impl StyleAxis {
+    pub fn active_option(&self) -> Option<&StyleAxisOption> {
+        if self.selected.is_empty() {
+            return None;
+        }
+        self.options.iter().find(|o| o.id == self.selected)
+    }
+}
+
 impl NarrativeStyle {
+    fn selected_id(&self, axis: &str) -> Option<&str> {
+        self.axes
+            .iter()
+            .find(|a| a.id == axis)
+            .and_then(StyleAxis::active_option)
+            .map(|o| o.id.as_str())
+    }
+
+    pub fn effective_pace(&self) -> NarrativePace {
+        match self.selected_id("pace") {
+            Some("slow") => NarrativePace::Slow,
+            Some("standard") => NarrativePace::Standard,
+            Some("fast") => NarrativePace::Fast,
+            _ => NarrativePace::Adaptive,
+        }
+    }
+
+    pub fn effective_length(&self) -> NarrativeLength {
+        match self.selected_id("length") {
+            Some("concise") => NarrativeLength::Concise,
+            Some("medium") => NarrativeLength::Medium,
+            Some("detailed") => NarrativeLength::Detailed,
+            _ => NarrativeLength::Adaptive,
+        }
+    }
+
     pub fn tail_anchor(&self) -> String {
-        let parts = [
-            match self.controls.pov {
-                NarrativePov::Auto => "",
-                NarrativePov::FirstPerson => "第一人称",
-                NarrativePov::SecondPerson => "第二人称",
-                NarrativePov::ThirdPerson => "第三人称",
-            },
-            match self.controls.pace {
-                NarrativePace::Adaptive => "",
-                NarrativePace::Slow => "慢推进（细写当下互动，同时让场内事务自然前移半步）",
-                NarrativePace::Standard => "标准推进（承接后顺势推进一拍进展）",
-                NarrativePace::Fast => "快推进（推进完整事件段落）",
-            },
-            match self.controls.length {
-                NarrativeLength::Adaptive => "",
-                NarrativeLength::Concise => "纯正文约350–650字",
-                NarrativeLength::Medium => "纯正文约800–1300字",
-                NarrativeLength::Detailed => "纯正文约1400–2200字",
-            },
-            match self.controls.agency {
-                PlayerAgency::Strict => "严格保留玩家言行与决定权，不撤销玩家已做行动",
-                PlayerAgency::LightMirror => "仅可轻承接玩家动作瞬间，不替做新决定",
-                PlayerAgency::CoWrite => "可适度润色扩展玩家描写，重大决定仍交还玩家",
-            },
-        ];
-        let parts = parts
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>();
-        format!("本轮约束：{}；正文在自然交互点交棒。", parts.join(" · "))
+        self.render_tail_anchor(str::to_owned)
+    }
+
+    /// Resolve placeholders before budgeting, so long names cannot overrun the reserve.
+    pub fn render_tail_anchor(&self, expand: impl Fn(&str) -> String) -> String {
+        const PREFIX: &str = "本轮约束：";
+        const SEP: &str = " · ";
+        let enabled = |id: &str| self.blocks.iter().any(|b| b.enabled && b.id == id);
+        let mut parts = self
+            .axes
+            .iter()
+            .filter_map(StyleAxis::active_option)
+            .map(|o| o.anchor.trim())
+            .chain(enabled("anti-slop-prose").then_some("禁否定对照与紫文"))
+            .chain(
+                enabled("active-handoff")
+                    .then_some("道具翻篇，停在具体事件或抉择点，禁景物静物收尾"),
+            )
+            .filter(|s| !s.is_empty())
+            .map(expand)
+            .filter(|s| !s.trim().is_empty());
+        let Some(first) = parts.next() else {
+            return String::new();
+        };
+        let mut anchor = PREFIX.to_owned();
+        let budget = STYLE_TAIL_ANCHOR_MAX_CHARS - 1;
+        anchor.extend(first.trim().chars().take(budget - PREFIX.chars().count()));
+        let mut remaining = budget - anchor.chars().count();
+        for part in parts {
+            let part = part.trim();
+            let cost = SEP.chars().count() + part.chars().count();
+            if cost > remaining {
+                break;
+            }
+            anchor.push_str(SEP);
+            anchor.push_str(part);
+            remaining -= cost;
+        }
+        anchor.push('。');
+        anchor
     }
 
     pub fn render(&self) -> String {
         std::iter::once(self.instructions.trim())
+            .chain(
+                self.axes
+                    .iter()
+                    .filter_map(StyleAxis::active_option)
+                    .map(|o| o.content.trim()),
+            )
             .chain(
                 self.blocks
                     .iter()
@@ -285,6 +339,87 @@ impl ContextBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_axes_follow_selection_and_order() {
+        let mut style = NarrativeStyle {
+            instructions: "  开头  ".into(),
+            blocks: vec![StyleBlock {
+                content: " 收尾 ".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(style.tail_anchor().is_empty());
+        let axis = StyleAxis {
+            selected: "a".into(),
+            options: vec![
+                StyleAxisOption {
+                    id: "a".into(),
+                    content: " {{user}}落笔 ".into(),
+                    anchor: " 甲 ".into(),
+                    ..Default::default()
+                },
+                StyleAxisOption {
+                    id: "b".into(),
+                    content: "乙".into(),
+                    anchor: "乙".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        style.axes = vec![axis.clone(), axis];
+        style.axes[1].selected = "b".into();
+        assert_eq!(
+            render_names(&style.render(), "小舟", ""),
+            "开头\n\n小舟落笔\n\n乙\n\n收尾"
+        );
+        assert_eq!(style.tail_anchor(), "本轮约束：甲 · 乙。");
+        style.axes.remove(0);
+        style.axes[0].options[1].content = "改写".into();
+        assert_eq!(style.render(), "开头\n\n改写\n\n收尾");
+        style.axes[0].selected = "missing".into();
+        assert_eq!(style.render(), "开头\n\n收尾");
+        style.axes[0].selected.clear();
+        style.axes[0].options[0].id.clear();
+        assert!(style.axes[0].active_option().is_none());
+    }
+
+    #[test]
+    fn tail_anchor_keeps_whole_entries_and_truncates_only_the_first() {
+        let axis = |text: &str| StyleAxis {
+            selected: "x".into(),
+            options: vec![StyleAxisOption {
+                id: "x".into(),
+                anchor: text.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let long = "界".repeat(STYLE_TAIL_ANCHOR_MAX_CHARS);
+        let mut style = NarrativeStyle {
+            axes: vec![axis("  "), axis("短"), axis(&long), axis("末")],
+            ..Default::default()
+        };
+        assert_eq!(style.tail_anchor(), "本轮约束：短。");
+        style.axes.drain(..2);
+        let anchor = style.tail_anchor();
+        assert_eq!(anchor.chars().count(), STYLE_TAIL_ANCHOR_MAX_CHARS);
+        assert_eq!(
+            anchor,
+            format!(
+                "本轮约束：{}。",
+                "界".repeat(STYLE_TAIL_ANCHOR_MAX_CHARS - "本轮约束：。".chars().count())
+            )
+        );
+        style.axes = vec![axis("{{user}}")];
+        assert_eq!(
+            style.render_tail_anchor(|s| render_names(s, &long, "")),
+            anchor
+        );
+    }
 
     #[test]
     fn output_limit_tracks_call_site_and_small_windows() {

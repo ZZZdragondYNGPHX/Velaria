@@ -3,7 +3,7 @@ use regex::{Captures, Regex};
 use std::{
     collections::VecDeque,
     sync::{LazyLock, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const CAPACITY: usize = 500;
@@ -125,7 +125,32 @@ impl Engine {
     }
 }
 
+fn token_counts(u: ai::TokenUsage) -> String {
+    let ratio = 100. * u.cached_tokens as f64 / u.input_tokens.max(1) as f64;
+    format!(
+        "input={} cached={} cache_write={} output={} thinking={} 命中率={ratio:.1}%",
+        u.input_tokens, u.cached_tokens, u.cache_write_tokens, u.output_tokens, u.thinking_tokens
+    )
+}
+
 impl Trace {
+    pub fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    pub fn usage(&self, usage: ai::TokenUsage) {
+        self.info(&format!("TokenUsage {}", token_counts(usage)));
+    }
+
+    pub fn auxiliary_usage(&self, role: &str, model: &str, stream: &ai::ChatStream) {
+        let reason = json!(stream.finish_reason());
+        self.info(&format!(
+            "{role} TokenUsage model={model} {} finish={}",
+            token_counts(stream.usage()),
+            reason.as_str().unwrap_or("unknown")
+        ));
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -142,7 +167,15 @@ impl Trace {
     }
 
     pub fn record_redacted(&self, level: DevLogLevel, summary: &str, details: Option<String>) {
-        let duration_ms = Some(self.start.elapsed().as_millis() as u64);
+        self.push(level, summary, details, self.elapsed());
+    }
+
+    pub fn info_with_duration(&self, summary: &str, duration: Duration) {
+        self.push(DevLogLevel::Info, summary, None, duration);
+    }
+
+    fn push(&self, level: DevLogLevel, summary: &str, details: Option<String>, duration: Duration) {
+        let duration_ms = Some(duration.as_millis() as u64);
         let summary = redact(summary, 512);
         let mut ring = self.logs.0.lock().unwrap();
         if ring.entries.len() == CAPACITY {

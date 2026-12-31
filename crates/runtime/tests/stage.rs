@@ -66,6 +66,109 @@ async fn fresh_database_seed_reopen_and_reject_foreign_schema() {
     );
 }
 #[tokio::test]
+async fn reopen_refreshes_only_untouched_builtin_styles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join("stage.sqlite")
+        .to_string_lossy()
+        .into_owned();
+    drop(Engine::open(path.clone()).await.unwrap());
+    let db = Connection::open(&path).unwrap();
+    let styles = || {
+        db.prepare("SELECT data,updated_at,deleted_at FROM narrative_styles ORDER BY id")
+            .unwrap()
+            .query_map([], |row| {
+                let data: String = row.get(0)?;
+                Ok((
+                    serde_json::from_str::<Value>(&data).unwrap(),
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let logs = || {
+        db.query_row("SELECT count(*) FROM change_logs", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let recipe = serde_json::to_value(&storage::style_catalog().recipes[0]).unwrap();
+    assert_eq!(recipe["name"], "通用叙事");
+    assert_eq!(styles(), [(recipe.clone(), 0, None)]);
+    assert_eq!(logs(), 0);
+
+    db.execute(
+        "UPDATE narrative_styles SET data=json_set(data,'$.name','旧版','$.blocks',json('[]'))",
+        [],
+    )
+    .unwrap();
+    for id in [
+        "builtin-cinematic-drama",
+        "builtin-slice-of-life",
+        "builtin-literary-interior",
+        "builtin-mystery-noir",
+    ] {
+        db.execute(
+            "INSERT INTO narrative_styles(id,data,updated_at) VALUES(?1,json_object('id',?1,'name','旧版','isDefault',json('false')),0)",
+            [id],
+        ).unwrap();
+    }
+    assert_eq!(styles().len(), 5);
+    drop(Engine::open(path.clone()).await.unwrap());
+    assert_eq!(styles(), [(recipe.clone(), 0, None)]);
+    assert_eq!(logs(), 0);
+
+    // A synced default can coexist with a zero-version, non-default factory row.
+    db.execute("UPDATE narrative_styles SET data=json_set(data,'$.name','旧版','$.isDefault',json('false'))", []).unwrap();
+    let kind = api::ResourceKind::NarrativeStyle;
+    storage::templates::put(
+        &db,
+        kind,
+        json!({"id":"builtin-cinematic-drama","name":"我的默认","isDefault":true}),
+    )
+    .unwrap();
+    storage::templates::put(
+        &db,
+        kind,
+        json!({"id":"builtin-mystery-noir","name":"已删除"}),
+    )
+    .unwrap();
+    storage::templates::delete(&db, kind, "builtin-mystery-noir").unwrap();
+    let mut expected = styles();
+    assert!(expected[0].1 > 0 && expected[0].0["isDefault"] == true);
+    assert!(expected[2].2.is_some());
+    expected[1].0 = recipe;
+    expected[1].0["isDefault"] = false.into();
+    let prior_logs = logs();
+    drop(Engine::open(path.clone()).await.unwrap());
+    assert_eq!(styles(), expected);
+    assert_eq!(logs(), prior_logs);
+
+    storage::templates::put(
+        &db,
+        kind,
+        json!({"id":"builtin-grounded-narrative","name":"手动修改"}),
+    )
+    .unwrap();
+    let edited = styles();
+    drop(Engine::open(path.clone()).await.unwrap());
+    assert_eq!(styles(), edited);
+    storage::templates::delete(&db, kind, "builtin-grounded-narrative").unwrap();
+    db.execute(
+        "UPDATE narrative_styles SET updated_at=0 WHERE id='builtin-grounded-narrative'",
+        [],
+    )
+    .unwrap();
+    let deleted = styles();
+    drop(Engine::open(path).await.unwrap());
+    assert_eq!(styles(), deleted);
+}
+
+#[tokio::test]
 async fn resource_crud_page_defaults_fts_and_portable_json() {
     let f = Fixture::new().await;
     let mut p = f
@@ -423,27 +526,40 @@ async fn only_built_in_pack_round_trips_through_public_commands_and_opens() {
     }
     let styles = f.q(json!({"type":"list_narrative_styles"})).await;
     let catalog = f.q(json!({"type":"get_style_catalog"})).await;
-    assert_eq!(catalog["components"].as_array().unwrap().len(), 15);
-    let recipes = catalog["recipes"].as_array().unwrap();
-    assert_eq!(recipes.len(), 5);
-    assert_eq!(styles.as_array().unwrap().len(), 5);
-    for recipe in recipes {
-        assert!(styles.as_array().unwrap().contains(recipe));
-        assert!(
-            recipe["blocks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|b| b["enabled"] == true)
-        );
-        assert_eq!(
-            recipe["isDefault"],
-            recipe["id"] == "builtin-grounded-narrative"
-        );
+    let components = catalog["components"].as_array().unwrap();
+    assert_eq!(components.len(), 14);
+    assert_eq!(catalog["recipes"].as_array().unwrap().len(), 1);
+    assert_eq!(styles, catalog["recipes"]);
+    let recipe = &styles[0];
+    assert_eq!(recipe["id"], "builtin-grounded-narrative");
+    assert_eq!(recipe["isDefault"], true);
+    assert_eq!(recipe["axes"], catalog["axes"]);
+    let axes = recipe["axes"].as_array().unwrap();
+    let defaults: Vec<_> = axes
+        .iter()
+        .map(|a| (a["id"].as_str().unwrap(), a["selected"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        defaults,
+        [
+            ("pov", "auto"),
+            ("pace", "standard"),
+            ("length", "adaptive"),
+            ("agency", "guard"),
+            ("restatement", "no-restate"),
+            ("difficulty", "realistic"),
+            ("dialogue-ratio", "natural"),
+        ]
+    );
+    let blocks = recipe["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), components.len());
+    for (index, (block, component)) in blocks.iter().zip(components).enumerate() {
+        for field in ["id", "title", "content"] {
+            assert_eq!(block[field], component[field]);
+        }
+        assert_eq!(component["recommended"], index < 6);
+        assert_eq!(block["enabled"], component["recommended"]);
     }
-    assert_eq!(recipes[0]["blocks"].as_array().unwrap().len(), 8);
-    assert_eq!(recipes[0]["blocks"][0]["id"], "creative-priority");
-    assert_eq!(recipes[0]["blocks"][7]["id"], "natural-handoff");
 }
 
 #[tokio::test]
@@ -767,6 +883,10 @@ async fn health_checks_are_static_and_path_specific() {
         "title":" ","openings":[" "],"cast":[{"name":"甲","profile":"{{user"},{"name":"甲"}],
         "leadCharacterId":"missing","uiBundleAssetId":"oversize","coverAssetId":"missing",
         "world":{"premise":"{{bad}}"},"skills":[{"name":"","instructions":" "}],
+        "style":{"axes":[{"label":"视角","selected":"ok","options":[
+            {"id":"ok","label":"有效","content":"{{user}}","anchor":"{{char}}"},
+            {"id":"bad","label":"无效","content":"{{other}}","anchor":"{{user"}
+        ]}]},
         "trackers":[{"key":"hp","min":10,"max":1},{"key":"hp","kind":"enum","options":[]}]
     }});
     let issues = f.q(query.clone()).await;
@@ -788,12 +908,19 @@ async fn health_checks_are_static_and_path_specific() {
         "world.premise",
         "skills[0].name",
         "skills[0].instructions",
+        "style.axes[0].options[1].content",
+        "style.axes[0].options[1].anchor",
         "trackers[0].min",
         "trackers[1].key",
         "trackers[1].options",
     ] {
         assert!(paths.contains(&path), "{path} missing from {issues}");
     }
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.starts_with("style.axes[0].options[0]"))
+    );
     assert_eq!(f.q(json!({"type":"list_dev_logs"})).await, json!([]));
 }
 
@@ -1535,12 +1662,16 @@ async fn style_snapshots_defaults_undo_and_portable_copy() {
     let f = Fixture::new().await;
     let catalog = f.q(json!({"type":"get_style_catalog"})).await;
     let library = json!({"type":"list_narrative_styles"});
-    let mut style = catalog["recipes"][1].clone();
-    let original = style.clone();
+    let save = |value: &Value| json!({"type":"put_narrative_style","value":value});
+    let mut style = catalog["recipes"][0].clone();
+    style["id"] = "".into();
+    style["name"] = "自定义风格".into();
+    style["isDefault"] = false.into();
+    let original = f.cmd(save(&style)).await;
+    let mut style = original.clone();
     style["summary"] = json!("私有摘要");
     style["isDefault"] = true.into();
-    style["controls"]["agency"] = "co_write".into();
-    let save = |value: &Value| json!({"type":"put_narrative_style","value":value});
+    style["axes"][3]["selected"] = "autowrite".into();
     assert_eq!(f.cmd(save(&style)).await, style);
     let styles = f.q(library.clone()).await;
     assert_eq!(
@@ -1566,7 +1697,7 @@ async fn style_snapshots_defaults_undo_and_portable_copy() {
     assert_ne!(copy["id"], style["id"]);
     assert!(copy["deletedAt"].is_null());
     assert_eq!(copy["isDefault"], false);
-    assert_eq!(copy["controls"], style["controls"]);
+    assert_eq!(copy["axes"], style["axes"]);
     assert_eq!(copy["summary"], style["summary"]);
     f.cmd(json!({"type":"undo_change_log","id":log["id"]}))
         .await;
@@ -1614,9 +1745,38 @@ async fn style_snapshots_defaults_undo_and_portable_copy() {
 }
 
 #[tokio::test]
-async fn styles_normalize_duplicate_blocks_and_validate_override_source() {
+async fn styles_validate_axis_and_option_names() {
     let f = Fixture::new().await;
-    let style = json!({"name":"风格","blocks":[{"title":"一","id":"same"},{"title":"二","id":"same"},{"title":"三","id":" "}]});
+    for (axis, message) in [
+        (json!({"label":" "}), "请填写控制轴名称。"),
+        (
+            json!({"label":"速度","options":[]}),
+            "控制轴至少需要一个选项。",
+        ),
+        (
+            json!({"label":"速度","options":[{"label":" "}]}),
+            "请填写控制轴选项名称。",
+        ),
+    ] {
+        let command = json!({"type":"put_narrative_style","value":{"name":"风格","axes":[axis]}});
+        assert_eq!(
+            f.request("command", command).await["error"]["message"],
+            message
+        );
+    }
+}
+
+#[tokio::test]
+async fn styles_normalize_duplicate_ids_and_validate_override_source() {
+    let f = Fixture::new().await;
+    let style = json!({"name":"风格","axes":[
+        {"id":"pace","label":"速度","selected":"missing","options":[
+            {"id":"fast","label":"快"},{"id":"fast","label":"重复"},{"id":" ","label":"空白"}]},
+        {"id":"pace","label":"自定义","options":[{"label":"默认"}]},
+        {"label":"新轴","options":[{"id":"fast","label":"快"}]},
+        {"id":"length","label":"篇幅","selected":"medium","options":[
+            {"id":"concise","label":"短"},{"id":"medium","label":"中"}]}
+    ],"blocks":[{"title":"一","id":"same"},{"title":"二","id":"same"},{"title":"三","id":" "}]});
     let saved = f
         .cmd(json!({"type":"put_narrative_style","value":style}))
         .await;
@@ -1641,6 +1801,22 @@ async fn styles_normalize_duplicate_blocks_and_validate_override_source() {
         &local["styleOverride"],
         &copy,
     ] {
+        let axes = source["axes"].as_array().unwrap();
+        for list in [axes, axes[0]["options"].as_array().unwrap()] {
+            let ids = list
+                .iter()
+                .map(|v| v["id"].as_str().unwrap())
+                .collect::<std::collections::HashSet<_>>();
+            assert_eq!(ids.len(), list.len());
+            assert!(ids.iter().all(|id| !id.trim().is_empty()));
+        }
+        assert_eq!(axes[0]["id"], "pace");
+        assert_eq!(axes[0]["selected"], "fast");
+        assert_eq!(axes[1]["selected"], axes[1]["options"][0]["id"]);
+        assert_ne!(axes[1]["selected"], "");
+        assert_eq!(axes[2]["selected"], "fast");
+        assert_eq!(axes[3]["id"], "length");
+        assert_eq!(axes[3]["selected"], "medium");
         let ids = source["blocks"]
             .as_array()
             .unwrap()

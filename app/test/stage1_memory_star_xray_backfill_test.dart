@@ -32,8 +32,8 @@ class _Stage1TestGateway extends DemoVelariaGateway {
   final StreamController<GatewayBackgroundEvent> customEvents =
       StreamController<GatewayBackgroundEvent>.broadcast();
 
-  final List<({String sessionId, String nodeId})> backfillCalls =
-      <({String sessionId, String nodeId})>[];
+  final List<({String sessionId, String nodeId, bool force})> backfillCalls =
+      <({String sessionId, String nodeId, bool force})>[];
   Completer<sdk.NodeMeta>? backfillGate;
   bool failBackfill = false;
   int starMapQueryCount = 0;
@@ -114,9 +114,10 @@ class _Stage1TestGateway extends DemoVelariaGateway {
   @override
   Future<sdk.NodeMeta> backfillChronicle(
     String sessionId,
-    String nodeId,
-  ) async {
-    backfillCalls.add((sessionId: sessionId, nodeId: nodeId));
+    String nodeId, {
+    bool force = false,
+  }) async {
+    backfillCalls.add((sessionId: sessionId, nodeId: nodeId, force: force));
     if (failBackfill) {
       throw StateError('史官模型连接超时');
     }
@@ -124,7 +125,7 @@ class _Stage1TestGateway extends DemoVelariaGateway {
       return backfillGate!.future;
     }
     persistedStatusOverride[nodeId] = 'done';
-    return super.backfillChronicle(sessionId, nodeId);
+    return super.backfillChronicle(sessionId, nodeId, force: force);
   }
 }
 
@@ -943,19 +944,36 @@ void main() {
   });
 
   group('阶段 1 · 迟到/失败史官段落补抽入口、竞态防重与审查回归', () {
-    test('mapNodeMeta 正确映射 chronicleStatus(pending/done/stale/failed) 与可见性策略', () {
+    test('mapNodeMeta 正确映射 chronicleStatus(pending/done/stale/failed) 与 chronicleError 可见性策略', () {
       expect(
-        NativeVelariaGateway.mapNodeMeta(
-          const sdk.NodeMeta(chronicleStatus: 'done'),
-        ),
+        NativeVelariaGateway.mapNodeMeta(const sdk.NodeMeta()),
         isNull,
       );
-      expect(
-        NativeVelariaGateway.mapNodeMeta(
-          const sdk.NodeMeta(chronicleStatus: 'pending'),
-        ),
-        isNull,
+      final doneZero = NativeVelariaGateway.mapNodeMeta(
+        const sdk.NodeMeta(chronicleStatus: 'done'),
       );
+      expect(doneZero, isNotNull);
+      expect(doneZero!.chronicleStatus, 'done');
+      expect(doneZero.worldChangesCount, 0);
+      expect(doneZero.needsBackfill, isFalse);
+
+      final doneWithErr = NativeVelariaGateway.mapNodeMeta(
+        const sdk.NodeMeta(
+          chronicleStatus: 'done',
+          chronicleError: '请求受限 (429)',
+        ),
+      );
+      expect(doneWithErr, isNotNull);
+      expect(doneWithErr!.chronicleStatus, 'done');
+      expect(doneWithErr.chronicleError, '请求受限 (429)');
+      expect(doneWithErr.hasChronicleFailure, isTrue);
+
+      final pending = NativeVelariaGateway.mapNodeMeta(
+        const sdk.NodeMeta(chronicleStatus: 'pending'),
+      );
+      expect(pending, isNotNull);
+      expect(pending!.chronicleStatus, 'pending');
+
       final stale = NativeVelariaGateway.mapNodeMeta(
         const sdk.NodeMeta(chronicleStatus: 'stale'),
       );
@@ -972,7 +990,7 @@ void main() {
       expect(failed.isBackfillFailed, isTrue);
       expect(failed.worldChangesCount, 1);
 
-      // 纯正文关闭自动史官时不打扰
+      // 纯正文关闭全局史官时不打扰；开启全局史官后即便关自动史官也可进入手动补抽/重抽
       expect(
         stale.visibleFor(
           const NarrativePolicyVm(enableSilentHistorian: false),
@@ -984,8 +1002,8 @@ void main() {
         stale.visibleFor(
           const NarrativePolicyVm(enableSilentHistorian: true),
           autoExtractMemory: false,
-        ),
-        isNull,
+        )?.needsBackfill,
+        isTrue,
       );
       expect(
         stale.visibleFor(
@@ -1284,11 +1302,14 @@ void main() {
 
       expect(activeGw.backfillCalls.length, 1);
       expect(activeGw.backfillCalls.single.nodeId, 'p_4');
-      // 补抽完成后状态更新为 done，补抽卡片自动消失
+      expect(activeGw.backfillCalls.single.force, isFalse);
+      // 补抽完成后状态更新为 done，顶部卡片常驻并切换为「重新抽取」（force: true）
       expect(
         find.byKey(const Key('vela_chronicle_backfill_card_p_4')),
-        findsNothing,
+        findsOneWidget,
       );
+      expect(find.text(VelaL10n.stage.chronicleDone), findsOneWidget);
+      expect(find.text(VelaL10n.stage.reextractChronicle), findsOneWidget);
     });
   });
 }

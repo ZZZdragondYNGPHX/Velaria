@@ -842,7 +842,7 @@ fn prepare_projected(
         hidden,
         history_len,
         style_tail: story::active_style(s)
-            .map(NarrativeStyle::tail_anchor)
+            .map(|style| style.render_tail_anchor(|text| story::names(s, text)))
             .unwrap_or_default(),
         assistant_query,
         viewer: projection::viewer(c, s, view)?,
@@ -937,8 +937,8 @@ impl Plan {
             .await?;
         Ok(())
     }
-    pub fn log_recall(&self, trace: &Trace, selected: &RecallXRay, cache: bool) {
-        trace.info(&format!(
+    pub fn recall_summary(&self, selected: &RecallXRay, cache: bool) -> String {
+        format!(
             "召回候选 {} 条，入选 {} 条，缓存{}",
             self.ray.items.len(),
             selected
@@ -947,7 +947,7 @@ impl Plan {
                 .filter(|i| i.included && i.kind != "bridge")
                 .count(),
             if cache { "命中" } else { "未命中" }
-        ));
+        )
     }
     pub fn director_evidence(&self, ranked: &RecallXRay) -> Vec<String> {
         // Include recent beliefs and state even when the player only says "继续".
@@ -1598,7 +1598,7 @@ impl Engine {
             result = trace.scope(self.ranked(&plan, &task, false, &trace)) => result?,
         };
         let selected = plan.assemble(ranked, "", &plan.style_tail).1;
-        plan.log_recall(&trace, &selected, cache);
+        trace.info(&plan.recall_summary(&selected, cache));
         Ok(selected)
     }
 }

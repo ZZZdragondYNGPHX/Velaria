@@ -115,14 +115,16 @@ class _StageStylePanelState extends State<StageStylePanel>
                     ),
                   ),
                 ),
-                const SizedBox(height: 12),
-                IgnorePointer(
-                  ignoring: busy,
-                  child: StyleAxes(
-                    style.controls,
-                    (v) => setState(() => draft = style.copyWith(controls: v)),
+                if (style.axes.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  IgnorePointer(
+                    ignoring: busy,
+                    child: StyleAxes(
+                      style.axes,
+                      (v) => setState(() => draft = style.copyWith(axes: v)),
+                    ),
                   ),
-                ),
+                ],
                 for (final (i, b) in style.blocks.indexed)
                   SwitchListTile.adaptive(
                     contentPadding: EdgeInsets.zero,

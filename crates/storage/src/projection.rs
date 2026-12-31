@@ -53,6 +53,18 @@ pub(crate) fn historical_path() -> String {
     )
 }
 
+// Only the latest successful batch owns the source turn's replaceable changes.
+// Base entity IDs stay stable for later facts, player edits and other branches.
+pub(crate) fn updates_path(path: &str) -> String {
+    format!("{path}, latest AS (
+        SELECT w.story_depth,max(w.depth) AS depth FROM world_path w JOIN commits x ON x.id=w.id
+        WHERE x.chronicle_json IS NOT NULL AND NOT (x.chronicle_json->>'failed') GROUP BY w.story_depth),
+        active_updates AS (
+            SELECT p.* FROM world_path p JOIN commits x ON x.id=p.id
+            LEFT JOIN latest l ON l.story_depth=p.story_depth
+            WHERE x.chronicle_json IS NULL OR p.depth=l.depth)")
+}
+
 pub fn at(c: &Connection, s: &Session, view: Perspective, head: &str) -> Result<WorldState> {
     Ok(project(c, s, view, head, None, &[], None)?.0)
 }
@@ -135,21 +147,50 @@ fn project(
         Some(_) => (historical_path(), params![branch, depth], "change_path"),
         None => (world_path(), params![head], "world_path"),
     };
+    let updates_path = updates_path(&world_path);
+    // The model can reuse identities created by an earlier repair at this depth,
+    // but must supply its own descriptions and aliases for the replacement.
+    let (identities, attributes) = if branch.is_some() {
+        (
+            "(SELECT * FROM branch_path WHERE story_depth<=?2)",
+            "(SELECT * FROM active_updates WHERE story_depth<?2)",
+        )
+    } else {
+        ("world_path", "active_updates")
+    };
+    // The compiler needs confirmed slots from same-turn repairs, even if a
+    // later turn now occupies the slot. Keep the prompt on its original cut.
+    let (claim_path, claim_filter) = if branch.is_some() && privacy_head.is_none() {
+        (
+            identities,
+            "WHERE p.id IN (SELECT id FROM world_path) OR (f.kind='state' AND f.id IN
+                (SELECT d.claim_id FROM change_path w JOIN claim_changes d ON d.commit_id=w.id WHERE d.action='confirm'))",
+        )
+    } else {
+        ("world_path", "")
+    };
     let mut state=WorldState{
         head_commit_id:head.into(),depth,time:clock.display().ok_or_else(||invalid("日期无效。"))?,clock,
-        entities:docs(c,&format!("{world_path} SELECT json_object('id',e.id,'name',name,'kind',kind,'description',description,'visibility',visibility,'characterId',character_id,'depth',p.story_depth)
-        FROM entities e JOIN world_path p ON p.id=e.commit_id WHERE base_entity_id IS NULL ORDER BY p.depth,e.rowid"),path_args)?,
+        entities:docs(c,&format!("{updates_path} SELECT json_object('id',e.id,'name',name,'kind',kind,'description',CASE WHEN p.id IN (SELECT id FROM {attributes}) THEN description ELSE '' END,'visibility',visibility,'characterId',character_id,'depth',p.story_depth)
+        FROM entities e JOIN {identities} p ON p.id=e.commit_id WHERE base_entity_id IS NULL ORDER BY p.depth,e.rowid"),path_args)?,
         claims:docs(c,&format!("{world_path} SELECT json_object('id',f.id,'subjectEntityId',subject_entity_id,'predicate',predicate,'value',object_value,'visibility',visibility,'depth',p.story_depth,
         'kind',f.kind,'objectEntityId',object_entity_id,'modality',modality,'sequence',sequence,'salience',salience,'sceneTag',scene_tag,'eventTimeOffset',event_time_offset,
-        'elapsedMinutes',coalesce(x.chronicle_json->>'elapsedMinutes',x.world_time_json->>'elapsedMinutes'),
+        'elapsedMinutes',CASE WHEN x.chronicle_json->>'failed'=0 THEN x.chronicle_json->>'elapsedMinutes' ELSE x.world_time_json->>'elapsedMinutes' END,
         'participants',json((SELECT json_group_array(json_object('entityId',entity_id,'role',role) ORDER BY rowid) FROM claim_participants WHERE claim_id=f.id)))
-        FROM world_path p JOIN claims f ON f.valid_from_commit_id=p.id JOIN commits x ON x.id=p.actual ORDER BY p.depth,f.sequence,f.fts_id"),path_args)?,
-        edges:docs(c,&format!("{world_path} SELECT json_object('id',e.id,'fromClaimId',from_claim_id,'toClaimId',to_claim_id,'kind',kind,'weight',weight,'depth',p.story_depth)
+        FROM {claim_path} p JOIN claims f ON f.valid_from_commit_id=p.id JOIN commits x ON x.id=p.actual
+        {claim_filter} ORDER BY p.depth,f.sequence,f.fts_id"),path_args)?,
+        edges:docs(c,&format!("{updates_path} SELECT json_object('id',e.id,'fromClaimId',from_claim_id,'toClaimId',to_claim_id,'kind',kind,'weight',weight,'depth',p.story_depth)
         FROM world_path p JOIN claim_edges e ON e.commit_id=p.id WHERE e.id NOT IN
-        (SELECT edge_id FROM world_path w JOIN claim_edge_changes d ON d.commit_id=w.id) ORDER BY p.depth,e.rowid"),path_args)?,
-        threads:docs(c,&format!("{world_path} SELECT json_object('id',t.id,'depth',p.story_depth,'kind',kind,'title',title,'summary',summary,'ownerEntityId',owner_entity_id,'involvedEntityIds',json(involved_entity_ids),
+        (SELECT d.edge_id FROM world_path w JOIN claim_edge_changes d ON d.commit_id=w.id JOIN commits x ON x.id=w.id
+         WHERE w.id IN (SELECT id FROM {attributes}) OR d.edge_id NOT IN (SELECT value FROM json_each(x.chronicle_json,'$.invalidatedEdgeIds'))) ORDER BY p.depth,e.rowid"),path_args)?,
+        threads:docs(c,&format!("{updates_path} SELECT json_object('id',t.id,'depth',p.story_depth,'kind',kind,'title',title,'summary',summary,'ownerEntityId',owner_entity_id,'involvedEntityIds',json(involved_entity_ids),
         'status',status,'dueWorldTime',due_world_time,'evidenceClaimIds',json(evidence_claim_ids),'visibility',visibility,'triggerCondition',trigger_condition,'clockKind',clock_kind,'pressure',pressure,'pressureMax',pressure_max)
-        FROM world_path p JOIN threads t ON t.commit_id=p.id ORDER BY p.depth,t.rowid"),path_args)?,
+        FROM world_path p JOIN threads t ON t.commit_id=p.id
+        WHERE p.id IN (SELECT id FROM active_updates) OR (
+            t.id IN (SELECT value FROM commits x,json_each(x.chronicle_json,'$.createdThreadIds') WHERE x.id=p.id)
+            AND EXISTS (SELECT 1 FROM threads later JOIN active_updates a ON a.id=later.commit_id
+                        WHERE later.id=t.id AND a.story_depth>p.story_depth))
+        ORDER BY p.story_depth,p.depth,t.rowid"),path_args)?,
         ..Default::default()
     };
     if branch.is_none()
@@ -163,20 +204,26 @@ fn project(
         .iter_mut()
         .map(|e| (e.id.clone(), e))
         .collect();
-    let mut updates=c.prepare_cached(&format!("{world_path}
-        SELECT entity_id,alias,1 AS is_alias,p.depth,a.rowid FROM world_path p JOIN entity_aliases a ON a.commit_id=p.id
-        UNION ALL SELECT base_entity_id,description,0,p.depth,e.rowid FROM world_path p JOIN entities e ON e.commit_id=p.id WHERE base_entity_id IS NOT NULL ORDER BY 4,5"))?;
+    let mut updates=c.prepare_cached(&format!("{updates_path}
+        SELECT entity_id,alias,1 AS is_alias,p.depth,a.rowid FROM {attributes} p JOIN entity_aliases a ON a.commit_id=p.id
+        UNION ALL SELECT base_entity_id,description,0,p.depth,e.rowid FROM {attributes} p JOIN entities e ON e.commit_id=p.id WHERE base_entity_id IS NOT NULL ORDER BY 4,5"))?;
     let mut rows = updates.query(path_args)?;
     while let Some(row) = rows.next()? {
         if let Some(e) = entities.get_mut(&row.get::<_, String>(0)?) {
             let value: String = row.get(1)?;
             if row.get::<_, bool>(2)? {
-                e.aliases.push(value);
-            } else {
-                if !e.description.is_empty() {
-                    e.description.push('\n');
+                if !e.aliases.contains(&value) {
+                    e.aliases.push(value);
                 }
-                e.description.push_str(&value);
+            } else {
+                for line in value.lines() {
+                    if !e.description.lines().any(|old| old == line) {
+                        if !e.description.is_empty() {
+                            e.description.push('\n');
+                        }
+                        e.description.push_str(line);
+                    }
+                }
             }
         }
     }
@@ -227,9 +274,7 @@ fn project(
     // A successful re-extraction replaces earlier historian events at its
     // source depth, including transfers referring to pre-existing facts.
     let mut replay = Cognition::default();
-    let mut events=c.prepare_cached(&format!("{world_path}, latest AS (
-        SELECT w.story_depth,max(w.depth) AS depth FROM world_path w JOIN commits x ON x.id=w.id
-        WHERE x.chronicle_json IS NOT NULL AND NOT (x.chronicle_json->>'failed') GROUP BY w.story_depth)
+    let mut events=c.prepare_cached(&format!("{updates_path}
         SELECT json_object('entityId',b.holder_entity_id,'claimId',b.claim_id,'via',o.via,
             'sourceEntityId',o.source_entity_id,'aboutEntityId',b.about_entity_id,
             'action',b.action,'attitude',b.attitude,'believedValue',b.believed_value,'sequence',b.sequence),
@@ -398,10 +443,10 @@ pub fn graph(
             touch(id, t.depth);
         }
     }
-    let path = world_path();
+    let path = updates_path(&world_path());
     let mut updates=c.prepare_cached(&format!("{path}
-        SELECT a.entity_id,p.story_depth FROM world_path p JOIN entity_aliases a ON p.id=a.commit_id
-        UNION ALL SELECT e.base_entity_id,p.story_depth FROM world_path p JOIN entities e ON p.id=e.commit_id WHERE e.base_entity_id IS NOT NULL"))?;
+        SELECT a.entity_id,p.story_depth FROM active_updates p JOIN entity_aliases a ON p.id=a.commit_id
+        UNION ALL SELECT e.base_entity_id,p.story_depth FROM active_updates p JOIN entities e ON p.id=e.commit_id WHERE e.base_entity_id IS NOT NULL"))?;
     let mut rows = updates.query([&state.head_commit_id])?;
     while let Some(row) = rows.next()? {
         touch(&row.get::<_, String>(0)?, row.get(1)?);

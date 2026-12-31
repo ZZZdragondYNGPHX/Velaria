@@ -21,6 +21,7 @@ class _ControllableFaultGateway extends DemoVelariaGateway {
   int sendCalls = 0;
   int stopCalls = 0;
   int nextTurnCalls = 0;
+  final List<bool> nextTurnRetryFlags = <bool>[];
   final List<(String passageId, String content)> edits =
       <(String, String)>[];
   final List<String> deletedFrom = <String>[];
@@ -75,13 +76,16 @@ class _ControllableFaultGateway extends DemoVelariaGateway {
     String sessionId, {
     String? directorPreviewId,
     sdk.DirectorBriefPatch? directorBriefOverride,
+    bool retryPendingUser = false,
     StageStreamCallback? onStream,
   }) {
     nextTurnCalls += 1;
+    nextTurnRetryFlags.add(retryPendingUser);
     return super.nextTurn(
       sessionId,
       directorPreviewId: directorPreviewId,
       directorBriefOverride: directorBriefOverride,
+      retryPendingUser: retryPendingUser,
       onStream: onStream,
     );
   }

@@ -81,8 +81,8 @@ impl Hidden {
             .chain(state.entities.iter().map(|v| &v.id))
             .chain(replaced)
             .collect();
-        // A thread can fall back to an older version when a newer proof is
-        // private. Its ID alone never authorizes the newer text.
+        // A private update can share an ID with a public version. Conversely,
+        // a public historian thread may be absent just because it was replaced.
         let visible_fields: std::collections::HashSet<_> = state
             .threads
             .iter()
@@ -128,9 +128,17 @@ impl Hidden {
             SELECT f.id,f.predicate,f.object_value,f.scene_tag FROM world_path s JOIN claims f ON f.valid_from_commit_id=s.id
             JOIN entities e ON e.id=f.subject_entity_id
             WHERE f.visibility='secret' OR e.visibility='secret'
+            OR EXISTS(SELECT 1 FROM claim_changes d JOIN world_path w ON w.id=d.commit_id WHERE d.claim_id=f.id AND d.action='forget')
             OR EXISTS(SELECT 1 FROM belief_revisions b JOIN world_path w ON w.id=b.commit_id WHERE b.claim_id=f.id AND b.action='forget')
             OR EXISTS(SELECT 1 FROM entities x WHERE x.id=f.object_entity_id AND x.visibility='secret')
             OR EXISTS(SELECT 1 FROM claim_participants a JOIN entities x ON x.id=a.entity_id WHERE a.claim_id=f.id AND x.visibility='secret')),
+            restricted_threads AS MATERIALIZED (
+            SELECT t.id,t.title,t.summary,t.trigger_condition FROM world_path s
+            JOIN threads t ON t.commit_id=s.id JOIN commits x ON x.id=s.id
+            WHERE x.chronicle_json IS NULL OR s.story_depth>?2 OR t.visibility='secret'
+            OR EXISTS(SELECT 1 FROM entities e WHERE e.id=t.owner_entity_id AND e.visibility='secret')
+            OR EXISTS(SELECT 1 FROM json_each(t.involved_entity_ids) i JOIN entities e ON e.id=i.value WHERE e.visibility='secret')
+            OR EXISTS(SELECT 1 FROM json_each(t.evidence_claim_ids) i JOIN private_claims f ON f.id=i.value)),
             proofs AS (
             SELECT f.id,v.node_id,v.start_char,v.end_char,v.quote,
                 CASE v.target_kind WHEN 'statement' THEN 2 ELSE 0 END AS relay FROM private_claims f
@@ -149,10 +157,10 @@ impl Hidden {
             UNION ALL SELECT e.id,NULL,a.alias,0,NULL FROM world_path s JOIN entity_aliases a ON a.commit_id=s.id JOIN entities e ON e.id=a.entity_id WHERE e.visibility='secret'
             UNION ALL SELECT coalesce(e.base_entity_id,e.id),NULL,name,0,NULL FROM world_path s JOIN entities e ON e.commit_id=s.id WHERE visibility='secret'
             UNION ALL SELECT coalesce(e.base_entity_id,e.id),NULL,description,0,NULL FROM world_path s JOIN entities e ON e.commit_id=s.id WHERE visibility='secret'
-            UNION ALL SELECT t.id,NULL,title,0,NULL FROM world_path s JOIN threads t ON t.commit_id=s.id
-            UNION ALL SELECT t.id,NULL,summary,0,NULL FROM world_path s JOIN threads t ON t.commit_id=s.id
-            UNION ALL SELECT t.id,NULL,trigger_condition,0,NULL FROM world_path s JOIN threads t ON t.commit_id=s.id"))?;
-        let mut rows = stmt.query([privacy_head])?;
+            UNION ALL SELECT id,NULL,title,0,NULL FROM restricted_threads
+            UNION ALL SELECT id,NULL,summary,0,NULL FROM restricted_threads
+            UNION ALL SELECT id,NULL,trigger_condition,0,NULL FROM restricted_threads"))?;
+        let mut rows = stmt.query(params![privacy_head, state.depth])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let text: String = row.get(2)?;

@@ -10,6 +10,14 @@ import '../widgets/engines/engines.dart';
 import 'models.dart';
 import 'demo_style_catalog.dart';
 
+export 'models.dart'
+    show
+        AcceptedMessageFailure,
+        extractApiError,
+        formatApiError,
+        formatVelariaError,
+        unwrapVelariaError;
+
 // 在通用导入命令执行前限定资源类型，避免误导入其他资源。
 Map<String, dynamic> decodeStyleDocument(String json) {
   final doc = jsonDecode(json);
@@ -43,21 +51,27 @@ void checkExtensionRequest(bool safeMode, Map<String, Object?> request) {
   throw StateError(safeModeHint);
 }
 
-/// 已收到受理回执，用户楼已经提交；若 [userReverted] 为 true，说明后端已安全撤销孤立用户楼。
-class AcceptedMessageFailure implements Exception {
-  const AcceptedMessageFailure(this.cause, {this.userReverted = false});
-  final Object cause;
-  final bool userReverted;
-  @override
-  String toString() => cause.toString();
-}
-
 /// 已删除目标楼层，但随后重新加载会话快照失败。
 class PassageDeletedReloadFailure implements Exception {
   const PassageDeletedReloadFailure(this.cause);
   final Object cause;
   @override
   String toString() => cause.toString();
+}
+
+/// 后端已提交舞台切换（如切换回复版本 / 创建分支 / 切换分支 / 恢复书签），但随后重新加载会话快照失败。
+class StageSwitchedReloadFailure implements Exception {
+  const StageSwitchedReloadFailure(this.cause, {this.actionLabel = '切换舞台'});
+  final Object cause;
+  final String actionLabel;
+  @override
+  String toString() => cause.toString();
+}
+
+/// 已切换目标末楼回复版本，但随后重新加载会话快照失败。
+class ReplyVariantSwitchedReloadFailure extends StageSwitchedReloadFailure {
+  const ReplyVariantSwitchedReloadFailure(super.cause)
+    : super(actionLabel: '切换回复版本');
 }
 
 String formatClaimBriefSummary(
@@ -368,10 +382,15 @@ abstract interface class VelariaGateway {
     String? guidance,
     String? profileId,
     bool regenerate = false,
+    bool retryPendingUser = false,
     String? avoidSummary,
   });
   Future<bool> discardDirectorPreview(String sessionId, {String? previewId});
   Future<sdk.DirectorStateView> directorState(String sessionId);
+  Future<sdk.DirectorStateView> refreshDirectorCues(
+    String sessionId, {
+    String? profileId,
+  });
   Future<sdk.DirectorConferResult> conferDirector(
     String sessionId, {
     required String message,
@@ -416,6 +435,7 @@ abstract interface class VelariaGateway {
     String sessionId, {
     String? directorPreviewId,
     sdk.DirectorBriefPatch? directorBriefOverride,
+    bool retryPendingUser = false,
     StageStreamCallback? onStream,
   });
   Future<StageStateVm> regenerateLast(
@@ -425,6 +445,8 @@ abstract interface class VelariaGateway {
     sdk.DirectorBriefPatch? directorBriefOverride,
     StageStreamCallback? onStream,
   });
+  Future<ReplyVariantsVm> listReplyVariants(String sessionId);
+  Future<StageStateVm> selectReplyVariant(String sessionId, String nodeId);
   Future<bool> stopGeneration(String sessionId);
 
   Future<StageStateVm> editPassage(
@@ -464,7 +486,11 @@ abstract interface class VelariaGateway {
     String sessionId,
     String threadId,
   );
-  Future<sdk.NodeMeta> backfillChronicle(String sessionId, String nodeId);
+  Future<sdk.NodeMeta> backfillChronicle(
+    String sessionId,
+    String nodeId, {
+    bool force = false,
+  });
   Future<String> exportCognition(
     String sessionId, {
     String perspective = 'public',
@@ -1013,17 +1039,43 @@ class DemoVelariaGateway implements VelariaGateway {
   final Map<String, sdk.DirectorBackstage> _directorBackstages =
       <String, sdk.DirectorBackstage>{};
   final Map<String, bool> _directorBackstageRunning = <String, bool>{};
+  final Map<String, String> _directorBackstageErrors = <String, String>{};
+
+  /// 演示模式下的末楼同父兄弟回复候选（按 `sessionId|branchId|parentPassageId` 维护）。
+  final Map<String, List<PassageVm>> _replyVariants =
+      <String, List<PassageVm>>{};
+  /// 经人工编辑过的段落 ID（与后端对称规则一致：不再参与同父兄弟回复候选切换）。
+  final Set<String> _editedPassageIds = <String>{};
+
+  String _backstageErrorKey(String sessionId) {
+    final current = _sessions[sessionId];
+    final branchId = current == null ? 'main' : _activeBranchIdOf(current);
+    return '$sessionId|$branchId';
+  }
 
   @visibleForTesting
   void setDemoDirectorBackstage(
     String sessionId,
     sdk.DirectorBackstage backstage, {
     bool? running,
+    String? backstageError,
+    bool clearBackstageError = false,
     bool emitEvent = true,
   }) {
     _directorBackstages[sessionId] = backstage;
     if (running != null) {
       _directorBackstageRunning[sessionId] = running;
+    }
+    final errKey = _backstageErrorKey(sessionId);
+    if (clearBackstageError) {
+      _directorBackstageErrors.remove(errKey);
+    } else if (backstageError != null) {
+      final trimmed = backstageError.trim();
+      if (trimmed.isEmpty) {
+        _directorBackstageErrors.remove(errKey);
+      } else {
+        _directorBackstageErrors[errKey] = trimmed;
+      }
     }
     if (emitEvent && !_bgController.isClosed) {
       _bgController.add(
@@ -1797,14 +1849,15 @@ class DemoVelariaGateway implements VelariaGateway {
     ]);
 
     _styles.addAll(<StyleVm>[
-      const StyleVm(
+      StyleVm(
         id: 'style_immersive',
         isDefault: true,
         name: '克制叙事',
         group: '默认',
         summary: '用简体中文，以角色能感知的细节推进故事。',
         instructions: '用简体中文，以角色能感知的细节推进故事。',
-        blocks: <StyleBlockVm>[
+        axes: demoStyleCatalog.axes,
+        blocks: const <StyleBlockVm>[
           StyleBlockVm(
             id: 'blk_sensory',
             title: '感官与动作细节',
@@ -1928,6 +1981,7 @@ class DemoVelariaGateway implements VelariaGateway {
         id: 'p_1',
         floor: 1,
         kind: StoryPassageKind.narration,
+        isOpening: true,
         content: passage1Text,
         savedAnchors: <StoryAnnotationAnchor>[
           StoryAnnotationAnchor(
@@ -2503,6 +2557,7 @@ class DemoVelariaGateway implements VelariaGateway {
           id: 'pb_1',
           floor: 1,
           kind: StoryPassageKind.dialogue,
+          isOpening: true,
           speakerName: '白露',
           speakerSubtitle: '老街纸灯修复师',
           speakerAvatarAssetId: 'bailu_paper_lamp',
@@ -3522,6 +3577,7 @@ class DemoVelariaGateway implements VelariaGateway {
           id: _nextId('p'),
           floor: 1,
           kind: StoryPassageKind.dialogue,
+          isOpening: true,
           speakerName: char.name,
           speakerSubtitle: char.subtitle,
           speakerAvatarAssetId: char.avatarAssetId,
@@ -3734,11 +3790,24 @@ class DemoVelariaGateway implements VelariaGateway {
       );
     }
     if (_policy.enableDirector && current.enableDirector) {
-      return _buildDemoDirectorBrief(
+      final b = _buildDemoDirectorBrief(
         current,
         content: content,
         guidance: guidance,
         regenerate: regenerate,
+      );
+      if (directorBriefOverride == null) return b;
+      return sdk.DirectorBrief(
+        beat: directorBriefOverride.beat ?? b.beat,
+        sceneAnchor: b.sceneAnchor,
+        dramaticFocus: directorBriefOverride.dramaticFocus ?? b.dramaticFocus,
+        adjudication: directorBriefOverride.adjudication ?? b.adjudication,
+        riskGuards: directorBriefOverride.riskGuards ?? b.riskGuards,
+        preloadedSkills: b.preloadedSkills,
+        trackerSummary: b.trackerSummary,
+        usedModel: b.usedModel,
+        elapsedMs: b.elapsedMs,
+        degraded: b.degraded,
       );
     }
     return null;
@@ -3751,6 +3820,7 @@ class DemoVelariaGateway implements VelariaGateway {
     String? guidance,
     String? profileId,
     bool regenerate = false,
+    bool retryPendingUser = false,
     String? avoidSummary,
   }) async {
     final current = _requireSession(sessionId);
@@ -3871,8 +3941,62 @@ class DemoVelariaGateway implements VelariaGateway {
     return sdk.DirectorStateView(
       backstage: _backstageFor(sessionId),
       backstageRunning: _directorBackstageRunning[sessionId] ?? false,
+      backstageError: _directorBackstageErrors[_backstageErrorKey(sessionId)],
       clockThreads: _demoClockThreadsFor(current),
     );
+  }
+
+  @override
+  Future<sdk.DirectorStateView> refreshDirectorCues(
+    String sessionId, {
+    String? profileId,
+  }) async {
+    final current = _requireSession(sessionId);
+    if (!_policy.enableDirector || !current.enableDirector) {
+      throw const sdk.ApiFailure(
+        sdk.ApiError(code: 'director.disabled', message: '请先开启片场导演。'),
+      );
+    }
+    if (current.directorMode == sdk.DirectorMode.stagehand) {
+      throw const sdk.ApiFailure(
+        sdk.ApiError(code: 'director.stagehand', message: '纯场记模式不生成待命切口。'),
+      );
+    }
+    if (_directorBackstageRunning[sessionId] == true) {
+      throw const sdk.ApiFailure(
+        sdk.ApiError(
+          code: 'director.backstage_busy',
+          message: '幕后编剧正在准备切口，请稍候。',
+        ),
+      );
+    }
+    final prev = _backstageFor(sessionId);
+    final freshId = _nextId('cue');
+    final nextCues = <sdk.StoryCue>[
+      sdk.StoryCue(
+        id: freshId,
+        title: '雾钟后的陌生敲门声',
+        opening: '雨势骤歇时，后廊门环被极轻地扣响三下。',
+        core: '来客带着与旧船单相互矛盾的新消息。',
+        development: '对方不急于表态，只观察你如何回应细节。',
+        closing: '将取舍交还给现场人物。',
+        estimatedTurns: 2,
+        isCrisis: false,
+      ),
+    ];
+    _directorBackstages[sessionId] = sdk.DirectorBackstage(
+      activeArc: prev.activeArc,
+      cueBox: nextCues,
+      directed: prev.directed,
+      highTensionStreak: prev.highTensionStreak,
+      omniscientArcTitles: prev.omniscientArcTitles,
+      recentArcTitles: prev.recentArcTitles,
+      recentSeedIds: prev.recentSeedIds,
+      sourceCommitId: prev.sourceCommitId,
+      turnsSincePlan: 0,
+    );
+    _directorBackstageErrors.remove(_backstageErrorKey(sessionId));
+    return directorState(sessionId);
   }
 
   @override
@@ -4185,6 +4309,7 @@ class DemoVelariaGateway implements VelariaGateway {
       speakerAvatarAssetId: current.session.avatarAssetId,
       content: replyText,
       finishReason: FinishReasonKind.stop,
+      modelName: current.activeModelId,
       audioLine: AudioLineVm(
         id: _nextId('aud'),
         passageId: replyPassageId,
@@ -4274,6 +4399,7 @@ class DemoVelariaGateway implements VelariaGateway {
     String sessionId, {
     String? directorPreviewId,
     sdk.DirectorBriefPatch? directorBriefOverride,
+    bool retryPendingUser = false,
     StageStreamCallback? onStream,
   }) async {
     final current = _requireSession(sessionId);
@@ -4293,6 +4419,7 @@ class DemoVelariaGateway implements VelariaGateway {
       kind: StoryPassageKind.narration,
       content: text,
       finishReason: FinishReasonKind.stop,
+      modelName: current.activeModelId,
       evolution: const EvolutionSummaryVm(
         worldChangesCount: 1,
         changeHighlights: <String>['世界时钟推进：海港响起三声雾号'],
@@ -4314,6 +4441,102 @@ class DemoVelariaGateway implements VelariaGateway {
   @override
   Future<bool> stopGeneration(String sessionId) async => true;
 
+  String? _replyVariantKey(StageStateVm stage) {
+    if (stage.passages.length <= 1 || stage.passages.last.isUser) return null;
+    final parentId = stage.passages[stage.passages.length - 2].id;
+    return '${stage.session.id}|${_activeBranchIdOf(stage)}|$parentId';
+  }
+
+  static String _replyVariantPreview(String content) {
+    final normalized = content.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (normalized.length <= 80) return normalized;
+    return normalized.substring(0, 80);
+  }
+
+  @override
+  Future<ReplyVariantsVm> listReplyVariants(String sessionId) async {
+    final current = _requireSession(sessionId);
+    final key = _replyVariantKey(current);
+    if (key == null) return ReplyVariantsVm.empty;
+    final last = current.passages.last;
+    final parentId = current.passages[current.passages.length - 2].id;
+    final stored = _replyVariants[key];
+    final list = _editedPassageIds.contains(last.id)
+        ? <PassageVm>[last]
+        : (stored != null && stored.any((p) => p.id == last.id))
+        ? stored
+        : <PassageVm>[last];
+    final activeIdx = list.indexWhere((p) => p.id == last.id);
+    return ReplyVariantsVm(
+      parentCommitId: 'c_$parentId',
+      activeNodeId: last.id,
+      activeIndex: activeIdx < 0 ? 0 : activeIdx,
+      variants: list
+          .asMap()
+          .entries
+          .map(
+            (e) => ReplyVariantVm(
+              nodeId: e.value.id,
+              commitId: 'c_${e.value.id}',
+              createdAt: e.key + 1,
+              preview: _replyVariantPreview(e.value.content),
+              finishReason: e.value.finishReason,
+            ),
+          )
+          .toList(growable: false),
+    );
+  }
+
+  @override
+  Future<StageStateVm> selectReplyVariant(
+    String sessionId,
+    String nodeId,
+  ) async {
+    _directorPreviews.remove(sessionId);
+    final current = _requireSession(sessionId);
+    final key = _replyVariantKey(current);
+    if (key == null) {
+      throw const sdk.ApiFailure(
+        sdk.ApiError(code: 'input.invalid', message: '末楼不是模型回复。'),
+      );
+    }
+    final last = current.passages.last;
+    if (_editedPassageIds.contains(last.id)) {
+      if (nodeId == last.id) return current;
+      throw const sdk.ApiFailure(
+        sdk.ApiError(code: 'input.invalid', message: '请选择当前末楼的有效回复候选。'),
+      );
+    }
+    final stored = _replyVariants[key];
+    final target =
+        stored
+            ?.where((p) => p.id == nodeId && !_editedPassageIds.contains(p.id))
+            .firstOrNull ??
+        (last.id == nodeId ? last : null);
+    if (target == null) {
+      throw const sdk.ApiFailure(
+        sdk.ApiError(code: 'input.invalid', message: '请选择当前末楼的有效回复候选。'),
+      );
+    }
+    if (target.id == last.id) {
+      return current;
+    }
+    final updatedPassages = <PassageVm>[
+      ...current.passages.sublist(0, current.passages.length - 1),
+      target,
+    ];
+    final updated = current.copyWith(
+      headCommitId: 'c_${target.id}',
+      session: current.session.copyWith(
+        lastExcerpt: target.content,
+        updatedAtLabel: '刚刚',
+      ),
+      passages: updatedPassages,
+    );
+    _commitActiveBranchState(sessionId, updated);
+    return _requireSession(sessionId);
+  }
+
   @override
   Future<StageStateVm> regenerateLast(
     String sessionId, {
@@ -4332,31 +4555,67 @@ class DemoVelariaGateway implements VelariaGateway {
       regenerate: true,
     );
     final last = current.passages.last;
-    final altText =
-        '${last.speakerName ?? '她'}沉默片刻，将黄铜镇纸重新挪回信封一角，唇角浮起一丝极淡的弧度：「既是故人托付，那这盏茶算我请的——不过进里屋之前，先把你衣摆上的码头泥擦干净。」';
+    final variantKey = _replyVariantKey(current);
+    final existing = variantKey == null
+        ? null
+        : _replyVariants.putIfAbsent(
+            variantKey,
+            () => _editedPassageIds.contains(last.id)
+                ? <PassageVm>[]
+                : <PassageVm>[last],
+          );
+    if (existing != null &&
+        !_editedPassageIds.contains(last.id) &&
+        !existing.any((p) => p.id == last.id)) {
+      existing.add(last);
+    }
+    final versionNum = (existing?.length ?? 0) + 1;
+    final trimmedGuidance = guidance?.trim();
+    final guidanceSuffix =
+        (trimmedGuidance != null && trimmedGuidance.isNotEmpty)
+        ? '（按指导：$trimmedGuidance）'
+        : '';
+    final speaker = last.speakerName ?? '她';
+    final altText = switch (versionNum % 3) {
+      2 =>
+        '$speaker沉默片刻，将黄铜镇纸重新挪回信封一角，唇角浮起一丝极淡的弧度：「既是故人托付，那这盏茶算我请的——不过进里屋之前，先把你衣摆上的码头泥擦干净。」$guidanceSuffix',
+      0 =>
+        '$speaker指尖轻敲柜台，抬眼扫过门缝外漫进来的海雾，压低声音道：「这章印我三年前在旧港见过一次。先把马灯熄了，随我从后廊走。」$guidanceSuffix',
+      _ =>
+        '$speaker将火漆信封贴在灯罩旁照了半息，神色骤然凝重，把青瓷茶盏推回你手边：「别急着开口，外头廊下刚多了两道脚步声。」$guidanceSuffix',
+    };
+    final nextId = variantKey == null ? last.id : _nextId('p');
     onStream?.call(accepted: true);
-    _emitDemoReply(current, last.id, altText, onStream);
+    _emitDemoReply(current, nextId, altText, onStream);
 
     // 重刷清除旧文本上的过期锚点、旧插画、旧音轨与旧检定记录
-    final refreshed = last.copyWith(
+    final refreshed = PassageVm(
+      id: nextId,
+      floor: last.floor,
+      kind: last.kind,
       content: altText,
+      speakerName: last.speakerName,
+      speakerSubtitle: last.speakerSubtitle,
+      speakerAvatarAssetId: last.speakerAvatarAssetId,
+      resolvedSpeakerAvatar: last.resolvedSpeakerAvatar,
       finishReason: FinishReasonKind.stop,
+      modelName: current.activeModelId,
       savedAnchors: const <StoryAnnotationAnchor>[],
       illustrations: const <IllustrationVm>[],
-      clearAudioLine: true,
       audioSegments: const <AudioLineVm>[],
       evolution: const EvolutionSummaryVm(
         worldChangesCount: 1,
         changeHighlights: <String>['已重刷末段并重置旧引文与检定记录'],
       ),
       directorBrief: directorBrief,
-      clearDirectorBrief: directorBrief == null,
     );
+    existing?.add(refreshed);
     final updatedPassages = <PassageVm>[
       ...current.passages.sublist(0, current.passages.length - 1),
       refreshed,
     ];
     final updated = current.copyWith(
+      headCommitId: 'c_$nextId',
       session: current.session.copyWith(
         lastExcerpt: altText,
         updatedAtLabel: '刚刚',
@@ -4397,6 +4656,12 @@ class DemoVelariaGateway implements VelariaGateway {
   ) async {
     _directorPreviews.remove(sessionId);
     final current = _requireSession(sessionId);
+    final original = current.passages
+        .where((p) => p.id == passageId)
+        .firstOrNull;
+    if (original == null || original.content == content) {
+      return current;
+    }
     final updatedPassages = current.passages
         .map((p) {
           if (p.id != passageId) return p;
@@ -4436,6 +4701,15 @@ class DemoVelariaGateway implements VelariaGateway {
           : current.session.copyWith(lastExcerpt: updatedPassages.last.content),
       passages: updatedPassages,
     );
+    _editedPassageIds.add(passageId);
+    final variantKey = _replyVariantKey(updated);
+    if (variantKey != null && _replyVariants.containsKey(variantKey)) {
+      final list = _replyVariants[variantKey]!;
+      list.removeWhere((p) => p.id == passageId);
+      if (list.isEmpty) {
+        _replyVariants.remove(variantKey);
+      }
+    }
     _commitActiveBranchState(sessionId, updated);
     return _requireSession(sessionId);
   }
@@ -4449,6 +4723,14 @@ class DemoVelariaGateway implements VelariaGateway {
     final current = _requireSession(sessionId);
     final idx = current.passages.indexWhere((p) => p.id == passageId);
     if (idx < 0) return current;
+    final oldKey = _replyVariantKey(current);
+    final deletedIds = current.passages.sublist(idx).map((p) => p.id).toSet();
+    if (oldKey != null) {
+      _replyVariants[oldKey]?.removeWhere((p) => deletedIds.contains(p.id));
+      if (_replyVariants[oldKey]?.isEmpty ?? false) {
+        _replyVariants.remove(oldKey);
+      }
+    }
     final kept = current.passages.sublist(0, idx);
     final floorCount = kept.isEmpty ? 0 : kept.last.floor;
     final updated = current.copyWith(
@@ -4921,8 +5203,9 @@ class DemoVelariaGateway implements VelariaGateway {
   @override
   Future<sdk.NodeMeta> backfillChronicle(
     String sessionId,
-    String nodeId,
-  ) async {
+    String nodeId, {
+    bool force = false,
+  }) async {
     final current = _requireSession(sessionId);
     var resultFacts = 1;
     final nextPassages = current.passages
@@ -4942,6 +5225,7 @@ class DemoVelariaGateway implements VelariaGateway {
               worldChangesCount: nextChanges,
               changeHighlights: nextHighlights,
               chronicleStatus: 'done',
+              clearChronicleError: true,
             ),
           );
         })
@@ -5691,6 +5975,7 @@ class DemoVelariaGateway implements VelariaGateway {
       group: '未分组',
       summary: '用短句和现场细节推进叙事。',
       instructions: '以简洁的动作呈现情绪，保留自然停顿。',
+      axes: demoStyleCatalog.axes,
       blocks: demoStyleCatalog.recipes.first.blocks.take(2).toList(),
     );
   }
@@ -7253,6 +7538,7 @@ class DemoVelariaGateway implements VelariaGateway {
       switch (qType) {
         case 'get_style_catalog':
           return sdk.StyleCatalog(
+            axes: demoStyleCatalog.axes.map((a) => a.toSdk()).toList(),
             components: demoStyleCatalog.components,
             recipes: demoStyleCatalog.recipes.map((s) => s.toSdk()).toList(),
           ).toJson();

@@ -688,96 +688,332 @@ class _StagePageState extends State<StagePage>
 
   Widget _buildPendingUserBar(StageStateVm stage) {
     final sc = widget.stageController;
-    final show =
-        !sc.isGenerating &&
-        !sc.isPreviewLoading &&
-        !sc.isSwitchingSession &&
-        sc.pendingDirectorPreview == null &&
-        stage.passages.isNotEmpty &&
-        stage.passages.last.isUser;
-    if (!show) return const SizedBox.shrink();
-    final lastUser = stage.passages.last;
-    return ValueListenableBuilder<TextEditingValue>(
-      valueListenable: _inputController,
-      builder: (context, inputValue, _) {
-        final theme = VelaTheme.of(context);
-        final hasInput = inputValue.text.trim().isNotEmpty;
-        return Container(
-          key: const Key('vela_stage_pending_user_bar'),
-          margin: const EdgeInsets.only(bottom: 6),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-          decoration: BoxDecoration(
-            color: theme.surfaceAlt.withValues(
-              alpha: theme.isDark ? 0.72 : 0.88,
+    final suppressed =
+        sc.isGenerating ||
+        sc.isPreviewLoading ||
+        sc.isSwitchingSession ||
+        sc.pendingDirectorPreview != null;
+    if (suppressed) return const SizedBox.shrink();
+
+    final hasPendingUser =
+        stage.passages.isNotEmpty && stage.passages.last.isUser;
+    final failure = sc.activeTurnFailure;
+
+    // 场景 A：玩家末楼已保留，展示待回复条并附带最近一次失败原因（若有）
+    if (hasPendingUser) {
+      final lastUser = stage.passages.last;
+      return ValueListenableBuilder<TextEditingValue>(
+        valueListenable: _inputController,
+        builder: (context, inputValue, _) {
+          final theme = VelaTheme.of(context);
+          final hasInput = inputValue.text.trim().isNotEmpty;
+          return Container(
+            key: const Key('vela_stage_pending_user_bar'),
+            margin: const EdgeInsets.only(bottom: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              color: theme.surfaceAlt.withValues(
+                alpha: theme.isDark ? 0.72 : 0.88,
+              ),
+              borderRadius: VelaRadius.mdAll,
+              border: Border.all(
+                color: failure != null
+                    ? theme.terracotta.withValues(
+                        alpha: theme.isDark ? 0.45 : 0.34,
+                      )
+                    : theme.teaGoldBorder,
+              ),
             ),
-            borderRadius: VelaRadius.mdAll,
-            border: Border.all(color: theme.teaGoldBorder),
-          ),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            alignment: WrapAlignment.spaceBetween,
-            children: <Widget>[
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(
-                    Icons.hourglass_bottom_rounded,
-                    size: 14,
-                    color: theme.teaGold,
-                  ),
-                  const SizedBox(width: 5),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  alignment: WrapAlignment.spaceBetween,
+                  children: <Widget>[
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          failure != null
+                              ? Icons.error_outline_rounded
+                              : Icons.hourglass_bottom_rounded,
+                          size: 14,
+                          color: failure != null
+                              ? theme.terracotta
+                              : theme.teaGold,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          '上一条尚未回复',
+                          style: VelaTypography.ui(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w500,
+                            color: theme.inkSoft,
+                          ),
+                        ),
+                      ],
+                    ),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        VelaPillButton(
+                          key: const Key('vela_stage_retry_reply_btn'),
+                          label: '让 AI 回复',
+                          icon: Icons.auto_awesome_outlined,
+                          size: VelaButtonSize.sm,
+                          variant: VelaButtonVariant.gold,
+                          onPressed: _pendingUserBarBusy
+                              ? null
+                              : _retryPendingUserTurn,
+                        ),
+                        if (hasInput)
+                          VelaPillButton(
+                            key: const Key('vela_stage_merge_send_btn'),
+                            label: '合并发送',
+                            icon: Icons.merge_type_rounded,
+                            size: VelaButtonSize.sm,
+                            variant: VelaButtonVariant.secondary,
+                            onPressed: _pendingUserBarBusy
+                                ? null
+                                : () => _mergeSendPendingUser(stage, lastUser),
+                          ),
+                        VelaPillButton(
+                          key: const Key('vela_stage_recall_user_btn'),
+                          label: '退回输入框',
+                          icon: Icons.undo_rounded,
+                          size: VelaButtonSize.sm,
+                          variant: VelaButtonVariant.ghost,
+                          onPressed: _pendingUserBarBusy
+                              ? null
+                              : () => _recallPendingUser(stage, lastUser),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                if (failure != null) ...<Widget>[
+                  const SizedBox(height: 4),
                   Text(
-                    '上一条尚未回复',
+                    failure.summary,
+                    key: const Key('vela_stage_pending_user_error'),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                     style: VelaTypography.ui(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w500,
-                      color: theme.inkSoft,
+                      fontSize: 11.5,
+                      height: 1.35,
+                      color: theme.terracotta,
                     ),
                   ),
                 ],
-              ),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: <Widget>[
-                  VelaPillButton(
-                    key: const Key('vela_stage_retry_reply_btn'),
-                    label: '让 AI 回复',
-                    icon: Icons.auto_awesome_outlined,
-                    size: VelaButtonSize.sm,
-                    variant: VelaButtonVariant.gold,
-                    onPressed: _pendingUserBarBusy ? null : _triggerNextTurn,
-                  ),
-                  if (hasInput)
-                    VelaPillButton(
-                      key: const Key('vela_stage_merge_send_btn'),
-                      label: '合并发送',
-                      icon: Icons.merge_type_rounded,
-                      size: VelaButtonSize.sm,
-                      variant: VelaButtonVariant.secondary,
-                      onPressed: _pendingUserBarBusy
-                          ? null
-                          : () => _mergeSendPendingUser(stage, lastUser),
-                    ),
-                  VelaPillButton(
-                    key: const Key('vela_stage_recall_user_btn'),
-                    label: '退回输入框',
-                    icon: Icons.undo_rounded,
-                    size: VelaButtonSize.sm,
-                    variant: VelaButtonVariant.ghost,
-                    onPressed: _pendingUserBarBusy
-                        ? null
-                        : () => _recallPendingUser(stage, lastUser),
-                  ),
-                ],
-              ),
-            ],
+              ],
+            ),
+          );
+        },
+      );
+    }
+
+    // 场景 B：未落库或 userReverted 已退回输入框，持久展示本轮失败轻条 + 原地重试 + 关闭
+    if (failure == null || sc.missingChatModelHint) {
+      return const SizedBox.shrink();
+    }
+    final theme = VelaTheme.of(context);
+    return Container(
+      key: const Key('vela_stage_turn_failure_bar'),
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: theme.terracottaSoft.withValues(
+          alpha: theme.isDark ? 0.35 : 0.62,
+        ),
+        borderRadius: VelaRadius.mdAll,
+        border: Border.all(
+          color: theme.terracotta.withValues(alpha: theme.isDark ? 0.45 : 0.32),
+        ),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(
+            Icons.error_outline_rounded,
+            size: 14,
+            color: theme.terracotta,
           ),
-        );
-      },
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              failure.canRetry
+                  ? failure.summary
+                  : '${failure.summary} · 请回原剧本重新操作',
+              key: const Key('vela_stage_turn_failure_text'),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: VelaTypography.ui(
+                fontSize: 12,
+                height: 1.35,
+                color: theme.ink,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          if (failure.canRetry)
+            VelaPillButton(
+              key: const Key('vela_stage_failure_retry_btn'),
+              label: VelaL10n.common.retry,
+              icon: Icons.refresh_rounded,
+              size: VelaButtonSize.sm,
+              variant: VelaButtonVariant.gold,
+              onPressed: _pendingUserBarBusy
+                  ? null
+                  : () => _retryLastTurnFailure(failure),
+            ),
+          const SizedBox(width: 2),
+          IconButton(
+            key: const Key('vela_stage_failure_dismiss_btn'),
+            tooltip: VelaL10n.common.close,
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+            icon: Icon(Icons.close_rounded, size: 15, color: theme.inkSoft),
+            onPressed: sc.dismissTurnFailure,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _retryPendingUserTurn() async {
+    final sc = widget.stageController;
+    if (_pendingUserBarBusy ||
+        sc.isGenerating ||
+        sc.isSwitchingSession ||
+        sc.isPreviewLoading) {
+      return;
+    }
+    await sc.nextTurn(retryPendingUser: true);
+  }
+
+  Future<void> _retryLastTurnFailure(StageTurnFailure failure) async {
+    final sc = widget.stageController;
+    if (_pendingUserBarBusy ||
+        sc.isGenerating ||
+        sc.isSwitchingSession ||
+        sc.isPreviewLoading) {
+      return;
+    }
+    switch (failure.origin) {
+      case StageTurnFailureOrigin.composerSend:
+        if (_inputController.text.trim().isNotEmpty) {
+          await _sendCurrentInput();
+        } else if (failure.content != null &&
+            failure.content!.trim().isNotEmpty) {
+          await sc.sendMessage(
+            failure.content!,
+            outcomeBrief: failure.outcomeBrief,
+            previewSource: DirectorPreviewSource.composer,
+          );
+        } else {
+          sc.dismissTurnFailure();
+        }
+      case StageTurnFailureOrigin.externalSend:
+        if (failure.content != null && failure.content!.trim().isNotEmpty) {
+          if (sc.queued?.held == true &&
+              sc.queued?.text == failure.content!.trim()) {
+            sc.cancelQueue();
+          }
+          await sc.sendMessage(
+            failure.content!,
+            outcomeBrief: failure.outcomeBrief,
+            previewSource: DirectorPreviewSource.externalAction,
+          );
+        } else {
+          sc.dismissTurnFailure();
+        }
+      case StageTurnFailureOrigin.retryPendingUser:
+        await sc.nextTurn(retryPendingUser: true);
+      case StageTurnFailureOrigin.nextTurn:
+        await sc.nextTurn(retryPendingUser: false);
+      case StageTurnFailureOrigin.regenerateLast:
+        await sc.regenerateLast(guidance: failure.guidance);
+      case StageTurnFailureOrigin.scenarioAction:
+        sc.dismissTurnFailure();
+    }
+  }
+
+  bool _isComposerWriteBlocked() {
+    final sc = widget.stageController;
+    if (sc.isAnyBackfillRunning) {
+      widget.shellController.showNotice('史官补抽中，请稍后再发送');
+      return true;
+    }
+    if (sc.isSwitchingReplyVariant) {
+      widget.shellController.showNotice('正在切换回复版本，请稍候');
+      return true;
+    }
+    if (sc.isMutatingPassage) {
+      widget.shellController.showNotice('正在更新正文，请稍候');
+      return true;
+    }
+    if (sc.needsStageResync) {
+      widget.shellController.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(sc.resyncActiveStage());
+      return true;
+    }
+    return false;
+  }
+
+  Widget _buildStageResyncBar() {
+    final sc = widget.stageController;
+    if (!sc.needsStageResync || sc.isSwitchingSession) {
+      return const SizedBox.shrink();
+    }
+    final theme = VelaTheme.of(context);
+    return Container(
+      key: const Key('vela_stage_resync_bar'),
+      margin: const EdgeInsets.only(bottom: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: theme.terracottaSoft.withValues(
+          alpha: theme.isDark ? 0.35 : 0.62,
+        ),
+        borderRadius: VelaRadius.mdAll,
+        border: Border.all(
+          color: theme.terracotta.withValues(alpha: theme.isDark ? 0.45 : 0.32),
+        ),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.sync_problem_rounded, size: 15, color: theme.terracotta),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              '舞台状态已切换，但尚未同步至最新内容',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: VelaTypography.ui(
+                fontSize: 12,
+                height: 1.35,
+                color: theme.ink,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          VelaPillButton(
+            key: const Key('vela_stage_resync_btn'),
+            label: '重新同步',
+            icon: Icons.refresh_rounded,
+            size: VelaButtonSize.sm,
+            variant: VelaButtonVariant.gold,
+            onPressed: () {
+              unawaited(sc.resyncActiveStage());
+            },
+          ),
+        ],
+      ),
     );
   }
 
@@ -793,6 +1029,9 @@ class _StagePageState extends State<StagePage>
         sc.isPreviewLoading ||
         sc.isSwitchingSession ||
         _activeSessionId != stage.session.id) {
+      return;
+    }
+    if (_isComposerWriteBlocked()) {
       return;
     }
     VelaHaptics.light();
@@ -826,7 +1065,7 @@ class _StagePageState extends State<StagePage>
         _activeSessionId == sid &&
         sc.activeStage?.session.id == sid &&
         sc.activeStage?.activeBranchId == branchId) {
-      await sc.nextTurn();
+      await sc.nextTurn(retryPendingUser: true);
     }
   }
 
@@ -842,6 +1081,9 @@ class _StagePageState extends State<StagePage>
         _activeSessionId != stage.session.id) {
       return;
     }
+    if (_isComposerWriteBlocked()) {
+      return;
+    }
     VelaHaptics.selection();
     final sid = stage.session.id;
     final branchId = stage.activeBranchId;
@@ -850,6 +1092,7 @@ class _StagePageState extends State<StagePage>
     try {
       final deleted = await sc.deleteFromPassage(lastUser.id);
       if (!deleted || !mounted) return;
+      sc.dismissTurnFailure();
       if (_activeSessionId == sid &&
           sc.activeStage?.session.id == sid &&
           sc.activeStage?.activeBranchId == branchId) {
@@ -886,12 +1129,20 @@ class _StagePageState extends State<StagePage>
       isLoading: pendingPreview.isLoading,
       directorMode: stage.directorMode,
       result: pendingPreview.result,
+      errorMessage: pendingPreview.errorMessage,
+      previewInvalidated: pendingPreview.previewInvalidated,
       pendingText: pendingPreview.source != DirectorPreviewSource.composer
           ? pendingPreview.content
           : null,
       onConfirm: _confirmDirectorPreview,
       onReroll: (avoidSummary) {
-        unawaited(sc.rerollDirectorPreview(avoidSummary: avoidSummary));
+        unawaited(_rerollDirectorPreview(avoidSummary));
+      },
+      onRetryPreview: () {
+        unawaited(_retryDirectorPreview());
+      },
+      onSkipPreview: () {
+        unawaited(_skipDirectorPreview());
       },
       onCancel: () {
         unawaited(sc.discardDirectorPreview());
@@ -907,6 +1158,7 @@ class _StagePageState extends State<StagePage>
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        _buildStageResyncBar(),
         _buildPendingUserBar(stage),
         if (pendingPreview != null)
           _previewCard(stage, pendingPreview),
@@ -1008,6 +1260,9 @@ class _StagePageState extends State<StagePage>
     final sc = widget.stageController;
     final pending = sc.pendingDirectorPreview;
     if (pending == null || pending.isLoading || pending.result == null) return;
+    if (_isComposerWriteBlocked()) {
+      return;
+    }
     final sid = pending.sessionId;
     final branchId = pending.branchId;
     final epoch = sc.sessionEpoch;
@@ -1086,6 +1341,150 @@ class _StagePageState extends State<StagePage>
     }
   }
 
+  Future<void> _rerollDirectorPreview(String? avoidSummary) async {
+    if (_pendingUserBarBusy) return;
+    final sc = widget.stageController;
+    final pending = sc.pendingDirectorPreview;
+    if (pending == null || pending.isLoading) return;
+    if (_isComposerWriteBlocked()) {
+      return;
+    }
+    final isComposerSend =
+        pending.action == DirectorPreviewActionKind.sendMessage &&
+        pending.source == DirectorPreviewSource.composer;
+    if (isComposerSend) {
+      final currentText = _inputController.text.trim();
+      final currentBriefRaw = _brief.text.trim();
+      final currentBrief = currentBriefRaw.isEmpty ? null : currentBriefRaw;
+      if (currentText.isEmpty) {
+        await sc.discardDirectorPreview();
+        widget.shellController.showNotice('输入内容为空，已取消原导演预审');
+        return;
+      }
+      await sc.rerollDirectorPreview(
+        avoidSummary: avoidSummary,
+        contentOverride: currentText,
+        outcomeBriefOverride: currentBrief,
+        clearOutcomeBrief: currentBrief == null,
+      );
+      return;
+    }
+    await sc.rerollDirectorPreview(avoidSummary: avoidSummary);
+  }
+
+  Future<void> _retryDirectorPreview() async {
+    if (_pendingUserBarBusy) return;
+    final sc = widget.stageController;
+    final pending = sc.pendingDirectorPreview;
+    if (pending == null || pending.isLoading) return;
+    if (_isComposerWriteBlocked()) {
+      return;
+    }
+    final isComposerSend =
+        pending.action == DirectorPreviewActionKind.sendMessage &&
+        pending.source == DirectorPreviewSource.composer;
+    if (isComposerSend) {
+      final currentText = _inputController.text.trim();
+      final currentBriefRaw = _brief.text.trim();
+      final currentBrief = currentBriefRaw.isEmpty ? null : currentBriefRaw;
+      if (currentText.isEmpty) {
+        await sc.discardDirectorPreview();
+        widget.shellController.showNotice('输入内容为空，已取消原导演预审');
+        return;
+      }
+      final snapshotText = (pending.content ?? '').trim();
+      final snapshotBrief = (pending.outcomeBrief ?? '').trim().isEmpty
+          ? null
+          : pending.outcomeBrief!.trim();
+      if (currentText != snapshotText || currentBrief != snapshotBrief) {
+        await sc.requestDirectorPreview(
+          action: DirectorPreviewActionKind.sendMessage,
+          content: currentText,
+          outcomeBrief: currentBrief,
+          guidance: currentBrief,
+          source: DirectorPreviewSource.composer,
+        );
+        return;
+      }
+    }
+    await sc.retryDirectorPreview();
+  }
+
+  Future<void> _skipDirectorPreview() async {
+    if (_pendingUserBarBusy) return;
+    final sc = widget.stageController;
+    final pending = sc.pendingDirectorPreview;
+    if (pending == null || pending.isLoading) return;
+    if (_isComposerWriteBlocked()) {
+      return;
+    }
+    final sid = pending.sessionId;
+    final branchId = pending.branchId;
+    final epoch = sc.sessionEpoch;
+    final isComposerSend =
+        pending.action == DirectorPreviewActionKind.sendMessage &&
+        pending.source == DirectorPreviewSource.composer;
+    String? sendText = pending.content;
+    String? sendBrief = pending.outcomeBrief;
+    if (isComposerSend) {
+      final currentText = _inputController.text.trim();
+      final currentBriefRaw = _brief.text.trim();
+      if (currentText.isEmpty) {
+        await sc.discardDirectorPreview();
+        widget.shellController.showNotice('输入内容为空，已取消原导演预审');
+        return;
+      }
+      sendText = currentText;
+      sendBrief = currentBriefRaw.isEmpty ? null : currentBriefRaw;
+      setState(() {
+        _brief.clear();
+        _showBrief = false;
+      });
+      _inputController.clear();
+      _draftsBySession.remove(sid);
+      _briefDrafts.remove(sid);
+    }
+    final outcome = await sc.skipDirectorPreviewAndExecute(
+      contentOverride: isComposerSend ? sendText : null,
+      outcomeBriefOverride: isComposerSend ? sendBrief : null,
+      clearOutcomeBrief: isComposerSend && sendBrief == null,
+    );
+    final currentStage = sc.activeStage;
+    final sameContext =
+        mounted &&
+        !sc.isSessionTransitioning &&
+        sc.sessionEpoch == epoch &&
+        _activeSessionId == sid &&
+        currentStage?.session.id == sid &&
+        currentStage?.activeBranchId == branchId;
+    if (isComposerSend &&
+        sendText != null &&
+        (outcome == SendMessageOutcome.failed ||
+            outcome == SendMessageOutcome.reverted) &&
+        sameContext) {
+      if (_inputController.text.isEmpty) {
+        _inputController.value = TextEditingValue(
+          text: sendText,
+          selection: TextSelection.collapsed(offset: sendText.length),
+        );
+        if (sendBrief != null && _brief.text.isEmpty) {
+          _brief.text = sendBrief;
+          setState(() => _showBrief = true);
+        }
+        _draftsBySession[sid] = sendText;
+        if (outcome == SendMessageOutcome.reverted) {
+          widget.shellController.showNotice(
+            '回复未完成，原内容已退回输入框，可直接修改或重发',
+          );
+        }
+      } else if (outcome == SendMessageOutcome.reverted) {
+        widget.shellController.showNotice(
+          '回复未完成，原消息已撤销，已保留当前草稿',
+        );
+      }
+    }
+  }
+
   Future<void> _triggerNextTurn() async {
     final sc = widget.stageController;
     if (_pendingUserBarBusy ||
@@ -1095,6 +1494,21 @@ class _StagePageState extends State<StagePage>
       return;
     }
     await sc.nextTurn();
+  }
+
+  Future<void> _quickReroll() async {
+    _finishReveal();
+    final sc = widget.stageController;
+    if (_pendingUserBarBusy ||
+        sc.isGenerating ||
+        sc.isSwitchingSession ||
+        sc.isPreviewLoading ||
+        sc.isAnyBackfillRunning ||
+        sc.isPassageMutationBusy ||
+        sc.needsStageResync) {
+      return;
+    }
+    await sc.regenerateLast();
   }
 
   Widget _briefButton({bool compact = false}) => IconButton(
@@ -1131,6 +1545,9 @@ class _StagePageState extends State<StagePage>
         sc.isPreviewLoading ||
         activeStage == null ||
         _activeSessionId != activeStage.session.id) {
+      return;
+    }
+    if (_isComposerWriteBlocked()) {
       return;
     }
     VelaHaptics.light();
@@ -1386,21 +1803,26 @@ class _StagePageState extends State<StagePage>
                 key: Key('vela_evolution_detail_sheet'),
               );
             }
+            final rawEvo = livePassage.evolution ?? const EvolutionSummaryVm();
             final evo =
                 livePassage.evolution?.visibleFor(
                   policy,
                   autoExtractMemory: liveStage.autoExtractMemory,
+                  isEvolving: widget.stageController.isNodeEvolving(passage.id),
                 ) ??
                 const EvolutionSummaryVm();
-            final canBackfill =
-                policy.enableSilentHistorian &&
-                liveStage.autoExtractMemory &&
-                evo.needsBackfill;
-            final isBackfilling = widget.stageController.isBackfillingNode(
+            final canChronicle =
+                !livePassage.isUser && livePassage.content.trim().isNotEmpty;
+            final chronicleStatus = livePassage.effectiveChronicleStatus;
+            final isDone = chronicleStatus == 'done';
+            final isEvolving = widget.stageController.isNodeEvolving(
               passage.id,
             );
+            final chronicleError = rawEvo.chronicleError?.trim();
+            final hasChronicleError =
+                chronicleError != null && chronicleError.isNotEmpty;
             final isEmptyDone =
-                !canBackfill &&
+                !canChronicle &&
                 evo.diceRolls.isEmpty &&
                 evo.changeHighlights.isEmpty &&
                 evo.toolTraces.isEmpty;
@@ -1420,36 +1842,80 @@ class _StagePageState extends State<StagePage>
                       ),
                     ),
                   ),
-                if (canBackfill) ...<Widget>[
+                if (canChronicle) ...<Widget>[
                   VelaPaperCard(
                     key: Key('vela_chronicle_backfill_card_${passage.id}'),
                     padding: const EdgeInsets.all(12),
                     borderRadius: VelaRadius.md,
-                    child: Row(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
-                        VelaStatusBadge(
-                          label: evo.isBackfillFailed
-                              ? VelaL10n.stage.chronicleFailed
-                              : VelaL10n.stage.chronicleStale,
-                          tone: evo.isBackfillFailed
-                              ? VelaBadgeTone.terracotta
-                              : VelaBadgeTone.loop,
+                        Row(
+                          children: <Widget>[
+                            VelaStatusBadge(
+                              label: isEvolving
+                                  ? VelaL10n.stage.chronicleEvolving
+                                  : chronicleStatus == 'failed'
+                                  ? VelaL10n.stage.chronicleFailed
+                                  : chronicleStatus == 'stale'
+                                  ? VelaL10n.stage.chronicleStale
+                                  : isDone
+                                  ? VelaL10n.stage.chronicleDone
+                                  : VelaL10n.stage.chronicleUnextracted,
+                              tone: isEvolving
+                                  ? VelaBadgeTone.gold
+                                  : chronicleStatus == 'failed'
+                                  ? VelaBadgeTone.terracotta
+                                  : chronicleStatus == 'stale'
+                                  ? VelaBadgeTone.loop
+                                  : isDone
+                                  ? VelaBadgeTone.success
+                                  : VelaBadgeTone.neutral,
+                            ),
+                            const Spacer(),
+                            VelaPillButton(
+                              key: Key('vela_backfill_chronicle_${passage.id}'),
+                              label: isEvolving
+                                  ? VelaL10n.stage.chronicleEvolving
+                                  : isDone
+                                  ? VelaL10n.stage.reextractChronicle
+                                  : VelaL10n.stage.backfillChronicle,
+                              icon: isDone
+                                  ? Icons.refresh_rounded
+                                  : Icons.auto_fix_high_rounded,
+                              variant: isDone
+                                  ? VelaButtonVariant.secondary
+                                  : VelaButtonVariant.gold,
+                              size: VelaButtonSize.sm,
+                              onPressed:
+                                  isEvolving ||
+                                      widget
+                                          .stageController
+                                          .isAnyBackfillRunning
+                                  ? null
+                                  : () => widget.stageController
+                                        .backfillChronicle(
+                                          passage.id,
+                                          force: isDone,
+                                        ),
+                            ),
+                          ],
                         ),
-                        const Spacer(),
-                        VelaPillButton(
-                          key: Key('vela_backfill_chronicle_${passage.id}'),
-                          label: isBackfilling
-                              ? VelaL10n.stage.backfillingChronicle
-                              : VelaL10n.stage.backfillChronicle,
-                          icon: Icons.auto_fix_high_rounded,
-                          variant: VelaButtonVariant.gold,
-                          size: VelaButtonSize.sm,
-                          onPressed: isBackfilling
-                              ? null
-                              : () => widget.stageController.backfillChronicle(
-                                  passage.id,
-                                ),
-                        ),
+                        if (hasChronicleError && !isEvolving) ...<Widget>[
+                          const SizedBox(height: 8),
+                          Text(
+                            isDone
+                                ? '上次重抽失败：$chronicleError（已保留原记录）'
+                                : chronicleError,
+                            key: Key('vela_chronicle_error_${passage.id}'),
+                            style: VelaTypography.ui(
+                              fontSize: 12,
+                              height: 1.4,
+                              color: theme.terracotta,
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -1537,10 +2003,18 @@ class _StagePageState extends State<StagePage>
           onConfirm: (v) => Navigator.pop(ctx, v),
         ),
       );
-  Future<void> _reroll() async {
+  Future<void> _rerollWithGuidance() async {
     _finishReveal();
     final sc = widget.stageController;
-    if (sc.isPreviewLoading) return;
+    if (_pendingUserBarBusy ||
+        sc.isGenerating ||
+        sc.isSwitchingSession ||
+        sc.isPreviewLoading ||
+        sc.isAnyBackfillRunning ||
+        sc.isPassageMutationBusy ||
+        sc.needsStageResync) {
+      return;
+    }
     final epoch = sc.sessionEpoch;
     final id = sc.activeStage?.passages.lastOrNull?.id;
     final instruction = await _prompt('重写末楼', '指导（留空直接重写）', '重写');
@@ -1548,7 +2022,7 @@ class _StagePageState extends State<StagePage>
         instruction != null &&
         sc.sessionEpoch == epoch &&
         sc.activeStage?.passages.lastOrNull?.id == id) {
-      final guidance = instruction.isEmpty ? null : instruction;
+      final guidance = instruction.trim().isEmpty ? null : instruction.trim();
       await sc.regenerateLast(guidance: guidance);
     }
   }
@@ -1610,6 +2084,14 @@ class _StagePageState extends State<StagePage>
   }
 
   Future<void> _openEditPassageModal(PassageVm passage) {
+    final sc = widget.stageController;
+    if (sc.isGenerating ||
+        sc.isPreviewLoading ||
+        sc.isSwitchingSession ||
+        sc.isPassageMutationBusy ||
+        sc.needsStageResync) {
+      return Future<void>.value();
+    }
     _finishReveal();
     final dirty = VelaDirtyTracker();
     return showVelaModal<void>(
@@ -1638,7 +2120,13 @@ class _StagePageState extends State<StagePage>
     PassageVm passage,
   ) async {
     final sc = widget.stageController;
-    if (sc.isGenerating || sc.isPreviewLoading || sc.isSwitchingSession) return;
+    if (sc.isGenerating ||
+        sc.isPreviewLoading ||
+        sc.isSwitchingSession ||
+        sc.isPassageMutationBusy ||
+        sc.needsStageResync) {
+      return;
+    }
     _finishReveal();
     final sid = stage.session.id;
     final branchId = stage.activeBranchId;
@@ -1658,6 +2146,8 @@ class _StagePageState extends State<StagePage>
         sc.isGenerating ||
         sc.isPreviewLoading ||
         sc.isSwitchingSession ||
+        sc.isPassageMutationBusy ||
+        sc.needsStageResync ||
         _activeSessionId != sid ||
         sc.activeStage?.session.id != sid ||
         sc.activeStage?.activeBranchId != branchId) {
@@ -2938,10 +3428,19 @@ class _StagePageState extends State<StagePage>
                             ) {
                               final passage = stage.passages[idx];
                               final isLast = idx == stage.passages.length - 1;
-                              final evolution = passage.evolution?.visibleFor(
-                                policy,
-                                autoExtractMemory: stage.autoExtractMemory,
-                              );
+                              final isEvolving = widget.stageController
+                                  .isNodeEvolving(passage.id);
+                              final evolution =
+                                  passage.evolution?.visibleFor(
+                                    policy,
+                                    autoExtractMemory: stage.autoExtractMemory,
+                                    isEvolving: isEvolving,
+                                  ) ??
+                                  (isEvolving
+                                      ? const EvolutionSummaryVm(
+                                          chronicleStatus: 'pending',
+                                        )
+                                      : null);
                               final isAnnotatingThis =
                                   isAnnotating &&
                                   widget.stageController.annotatingPassageId ==
@@ -2950,6 +3449,39 @@ class _StagePageState extends State<StagePage>
                                   policy.enableVoice &&
                                   widget.stageController.speakingPassageId ==
                                       passage.id;
+                              final replyVariants =
+                                  widget.stageController.replyVariants;
+                              final canRerollPassage =
+                                  isLast &&
+                                  widget.stageController.canRerollLastPassage;
+                              final showReplyVariants =
+                                  isLast &&
+                                  !passage.isUser &&
+                                  replyVariants.activeNodeId == passage.id &&
+                                  replyVariants.variants.length > 1;
+                              final rerollDisabled =
+                                  widget.stageController.isGenerating ||
+                                  widget.stageController.isAnyBackfillRunning ||
+                                  widget
+                                      .stageController
+                                      .isPassageMutationBusy ||
+                                  widget.stageController.isPreviewLoading ||
+                                  widget.stageController.needsStageResync;
+                              final variantDisabled =
+                                  widget.stageController.isGenerating ||
+                                  widget.stageController.isAnyBackfillRunning ||
+                                  widget
+                                      .stageController
+                                      .isPassageMutationBusy ||
+                                  widget.stageController.isPreviewLoading ||
+                                  widget.stageController.needsStageResync;
+                              final passageMutationDisabled =
+                                  widget.stageController.isGenerating ||
+                                  widget.stageController.isPreviewLoading ||
+                                  widget
+                                      .stageController
+                                      .isPassageMutationBusy ||
+                                  widget.stageController.needsStageResync;
 
                               Widget tile(String content) => StoryPassageTile(
                                 key: Key('vela_stage_passage_${passage.id}'),
@@ -3041,19 +3573,38 @@ class _StagePageState extends State<StagePage>
                                       .toggleIllustrationFavorite(item.id);
                                 },
                                 evolution: evolution
-                                    ?.toPassageEvolutionSummary(),
+                                    ?.toPassageEvolutionSummary(
+                                      isEvolving: isEvolving,
+                                    ),
                                 onEvolutionTap: evolution == null
                                     ? null
                                     : () => _openEvolutionSheet(
                                         passage,
                                         evolution,
                                       ),
+                                onRetryChronicle: !passage.isUser
+                                    ? () {
+                                        final force =
+                                            passage.effectiveChronicleStatus ==
+                                            'done';
+                                        unawaited(
+                                          widget.stageController
+                                              .backfillChronicle(
+                                                passage.id,
+                                                force: force,
+                                              ),
+                                        );
+                                      }
+                                    : null,
                                 directorBrief: passage.directorBrief,
                                 finishReason: passage.finishReason,
                                 onContinueTurn:
                                     isLast &&
                                         !widget.stageController.isGenerating
                                     ? _triggerNextTurn
+                                    : null,
+                                onQuickReroll: canRerollPassage
+                                    ? _quickReroll
                                     : null,
                                 actionsExpanded:
                                     _expandedActionsPassageId == passage.id,
@@ -3088,11 +3639,44 @@ class _StagePageState extends State<StagePage>
                                     ? null
                                     : () => widget.stageController
                                           .enterAnnotationMode(passage.id),
-                                onReroll: isLast ? _reroll : null,
-                                rerollDisabled:
-                                    widget.stageController.isGenerating,
+                                onReroll: canRerollPassage
+                                    ? _quickReroll
+                                    : null,
+                                onRerollWithGuidance: canRerollPassage
+                                    ? _rerollWithGuidance
+                                    : null,
+                                rerollDisabled: rerollDisabled,
+                                replyVariantIndex: showReplyVariants
+                                    ? replyVariants.safeActiveIndex
+                                    : null,
+                                replyVariantCount: showReplyVariants
+                                    ? replyVariants.variants.length
+                                    : 0,
+                                replyVariantDisabled: variantDisabled,
+                                replyVariantSwitching: widget
+                                    .stageController
+                                    .isSwitchingReplyVariant,
+                                onPrevReplyVariant: showReplyVariants
+                                    ? () {
+                                        _finishReveal();
+                                        unawaited(
+                                          widget.stageController
+                                              .stepReplyVariant(-1),
+                                        );
+                                      }
+                                    : null,
+                                onNextReplyVariant: showReplyVariants
+                                    ? () {
+                                        _finishReveal();
+                                        unawaited(
+                                          widget.stageController
+                                              .stepReplyVariant(1),
+                                        );
+                                      }
+                                    : null,
                                 onBranch: () => _openBranchModal(passage),
                                 onEdit: () => _openEditPassageModal(passage),
+                                editDisabled: passageMutationDisabled,
                                 onDelete:
                                     ((idx > 0 || passage.isUser) &&
                                         passage.floor > 0)
@@ -3102,9 +3686,7 @@ class _StagePageState extends State<StagePage>
                                         passage,
                                       )
                                     : null,
-                                deleteDisabled:
-                                    widget.stageController.isGenerating ||
-                                    widget.stageController.isPreviewLoading,
+                                deleteDisabled: passageMutationDisabled,
                               );
                               if (passage.id != _pseudoId || !_reveal.isAnimating) {
                                 return tile(passage.content);

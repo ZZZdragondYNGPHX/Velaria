@@ -22,12 +22,13 @@ Rust 内核通过本机 API v1 向 Flutter 客户端提供叙事、存储、模�
 - **个人素材库（Copy-on-Use，只存用户自建或主动收藏的可复用素材）**：
   - `characters`：纯演员模板（`name`、`aliases`、单一 Markdown `profile`、单一 `appearance` + 常服三态 + 头像/参考图、`voice` 默认声线与情绪覆盖）
   - `worlds`：纯活态世界蓝本（`name`、`premise`、`calendar`、`seed_entities`、`seed_facts`、`seed_threads`）
-  - `narrative_styles`：模块化叙事风格（基础 `instructions` + 有序可开关 `blocks: Vec<StyleBlock>`，5 套内置配方、15 块可拼装组件、默认 8 块 + 四轴尾部短锚点）
+  - `narrative_styles`：两层模块化叙事风格（基础 `instructions` + 开放互斥单选控制轴 `axes: Vec<StyleAxis>` + 有序可开关固定模块 `blocks: Vec<StyleBlock>`，1 套大一统内置预设：7 个内置控制轴 + 14 块可开关组件、默认启用 6 块，支持顶部正文与 ≤160 字尾部近因短锚双轨）
   - `skills`：极简按需 Agent Skill（全局个人技艺 + 剧本作用域内置技艺，平时仅挂目录摘要，按需 `read_skill` 读取）
 - **故事与历史（Git 式 Commit DAG）**：
   - `sessions`（舞台入口、`active_branch_ref_id`、`scenario_id` + 局内静态快照、玩家身份与覆盖模式、`style_id`、`epistemic_mode: Strict|Omniscient`、`enable_agent_tools`、`enable_director`、`director_mode`、`director_preview`、`director_notes`、`avoidance_anchors`、`sandbox`）
   - `commits`（不可变父链、`depth`、`world_time_json`、`kind`、`chronicle_json`、`director_json`；支持非破坏式带指导重生成与 CoW 节点编辑）
   - `story_nodes`（单正文 `content`、独立 `thinking`、`role`、`speaker_entity_id`、`speaker_name`、`meta_json` 含导演场记/工具轨迹/骰子记录/已结算轨道/建议行动芯片/透明 `finish_reason`）
+  - 末楼回复候选由 `ListReplyVariants` 按创建时间与提交 ID 升序列出，`activeIndex` 从 0 起算。当前正文之后的认知修订不影响末楼识别。`SelectReplyVariant` 只移动活动分支到目标回复提交，恢复该提交内的史官、导演和剧本 KV 状态，跳过其后的手动修订。编辑替换或显式删除的回复在本分支隐藏，共享历史保留。
   - `refs`（统一分支 `Branch` 与命名书签 `Bookmark`，分叉与读档均 O(1) 共享不可变前缀）
 - **动态世界与认知（ChronoWeave）**：
   - `entities`（局内人物/地点/物品/势力，含完整玩家实体描述）
@@ -47,7 +48,7 @@ Schema v9 拒绝旧版本数据库。`LlmProfile.isDefault` 只标记默认正�
 
 `AppSettings.modelBindings` 将槽位映射到预设 ID，最多 128 项，空白值清除绑定。允许预设稍后同步。绑定随应用设置参与 LAN 同步，`safeMode` 只保留在本机。删除预设时同步清理引用。
 
-- 自动史官 `historian`、片场导演 `director`、语义向量 `embedding`、交叉精排 `rerank` 各自要求开关开启且绑定有效。`historian`、`embedding`、`rerank` 缺少绑定时跳过对应调用；`director` 缺少绑定或失败时平滑降级为 0-LLM 本地规则预装配。
+- 自动史官 `historian`、片场导演 `director`、语义向量 `embedding`、交叉精排 `rerank` 各自要求开关开启且绑定有效。`historian`、`embedding`、`rerank` 缺少绑定时跳过对应调用。`director` 缺少有效绑定或正式生成时调用失败，均回落到本地规则预装，显式预审时调用失败则返回原始错误，供玩家重试或跳过预审。
 - 手动推进线索与历史补抽复用史官槽位。插图写词 `prompt_writer`、语音导演 `voice_director`、创作辅助 `assistant` 优先使用显式参数，没有有效绑定时回落默认正文 AI。
 - 插件通过 `modelSlots` 声明 `plugin:<pluginId>:<slotId>`，调用与生命周期见 [插件手册](PLUGIN_SDK.md#模型槽位)。
 

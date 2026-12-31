@@ -106,6 +106,7 @@ class AppShellController extends ChangeNotifier {
   List<ActiveTask> _activeTasks = const [];
   List<ActiveTask> get activeTasks => _activeTasks;
   int _taskRevision = 0;
+  int get taskRevision => _taskRevision;
   void syncTasks(List<ActiveTask> value) {
     _taskRevision++;
     // 回执只接管本会话对应的提交态。所有后端任务按 taskId 独立展示。
@@ -440,6 +441,7 @@ class StageSessionController extends ChangeNotifier {
     );
     _bgSub = gateway.backgroundEvents.listen(_handleBackgroundEvent);
     _kvSub = gateway.pluginKvChanges.listen(_handlePluginKvChanged);
+    shell.addListener(_onShellChanged);
   }
 
   final VelariaGateway gateway;
@@ -592,10 +594,71 @@ class StageSessionController extends ChangeNotifier {
   int _backstageRefreshToken = 0;
   Timer? _starMapSliceDebounce;
   final Set<String> _backfillingNodeIds = <String>{};
+  final Set<String> _evolvingNodeIds = <String>{};
   final Map<String, DateTime> _recentBackfillCompleted = <String, DateTime>{};
+  int _syncedTaskRevision = -1;
+  bool _isBatchBackfilling = false;
+  int _batchBackfillDone = 0;
+  int _batchBackfillTotal = 0;
 
   bool isBackfillingNode(String nodeId) =>
       _backfillingNodeIds.contains(nodeId);
+
+  bool get isAnyBackfillRunning =>
+      _isBatchBackfilling || _backfillingNodeIds.isNotEmpty;
+
+  Set<String> get evolvingNodeIds => Set<String>.unmodifiable(_evolvingNodeIds);
+
+  bool isNodeEvolving(String nodeId) =>
+      _evolvingNodeIds.contains(nodeId) || _backfillingNodeIds.contains(nodeId);
+
+  void _onShellChanged() {
+    if (_disposed || _switchingSession) return;
+    if (_syncedTaskRevision == shell.taskRevision) return;
+    _syncedTaskRevision = shell.taskRevision;
+    _syncEvolvingNodesFromTasks(shell.activeTasks);
+  }
+
+  void _syncEvolvingNodesFromTasks(
+    List<sdk.ActiveTask> tasks, {
+    bool notify = true,
+  }) {
+    final sid = _activeStage?.session.id;
+    final next = <String>{
+      if (sid != null)
+        for (final t in tasks)
+          if (t.kind == sdk.TaskKind.chronicle &&
+              t.sessionId == sid &&
+              t.subjectId != null &&
+              t.subjectId!.trim().isNotEmpty &&
+              t.label != '线索推进')
+            t.subjectId!,
+    };
+    final changed =
+        next.length != _evolvingNodeIds.length ||
+        !_evolvingNodeIds.containsAll(next);
+    if (!changed) return;
+    _evolvingNodeIds
+      ..clear()
+      ..addAll(next);
+    if (notify) _safeNotify();
+  }
+
+  bool get isBatchBackfilling => _isBatchBackfilling;
+  int get batchBackfillDone => _batchBackfillDone;
+  int get batchBackfillTotal => _batchBackfillTotal;
+
+  List<PassageVm> get pendingBackfillPassages {
+    final stage = _activeStage;
+    if (stage == null) return const <PassageVm>[];
+    return stage.passages
+        .where((p) {
+          if (p.isUser) return false;
+          final status = p.effectiveChronicleStatus;
+          return status == 'failed' || status == 'stale';
+        })
+        .toList(growable: false);
+  }
 
   bool _consumeBackfillEvolvedDedup(String sid, String? nodeId) {
     if (nodeId == null) return false;
@@ -610,18 +673,70 @@ class StageSessionController extends ChangeNotifier {
   PendingDirectorPreview? _pendingDirectorPreview;
   int _directorPreviewToken = 0;
 
+  // 最近一次生成失败上下文（供输入舱上方持久失败轻条展示与原地重试）
+  StageTurnFailure? _lastTurnFailure;
+
+  // 末楼同父兄弟回复候选（< 2/3 > 切换胶囊状态）
+  ReplyVariantsVm _replyVariants = ReplyVariantsVm.empty;
+  bool _isSwitchingReplyVariant = false;
+  bool _isMutatingPassage = false;
+  bool _stageSyncPending = false;
+  Future<bool>? _resyncingStageFuture;
+  int _replyVariantsRequestToken = 0;
+
+  ReplyVariantsVm get replyVariants => _replyVariants;
+  bool get isSwitchingReplyVariant => _isSwitchingReplyVariant;
+  bool get isMutatingPassage => _isMutatingPassage;
+  bool get isPassageMutationBusy =>
+      _isMutatingPassage || _isSwitchingReplyVariant;
+  bool get needsStageResync => _stageSyncPending;
+
+  /// 当前舞台末楼是否具备重刷资格（原生舞台与微前端剧情桥唯一真相源）：
+  /// 仅对非玩家且非开场白末楼开放，与后端 `reply_parent` 对齐，不依赖候选列表。
+  bool get canRerollLastPassage {
+    final stage = _activeStage;
+    if (stage == null || stage.passages.isEmpty) return false;
+    final last = stage.passages.last;
+    return !last.isUser && !last.isOpening;
+  }
+
+  StageTurnFailure? get activeTurnFailure {
+    final f = _lastTurnFailure;
+    final stage = _activeStage;
+    if (f == null || stage == null) return null;
+    if (f.sessionId != stage.session.id ||
+        f.branchId != stage.activeBranchId) {
+      return null;
+    }
+    return f;
+  }
+
+  void dismissTurnFailure() {
+    if (_lastTurnFailure == null) return;
+    _lastTurnFailure = null;
+    _safeNotify();
+  }
+
   // Phase 2 幕后导演席状态（耳麦记录仅轻缓存于内存，绝不写入主故事流）
   sdk.DirectorStateView? _directorState;
   bool _directorStateLoading = false;
+  String? _directorStateError;
+  bool _refreshingDirectorCues = false;
+  int _refreshCuesToken = 0;
   int _directorContextEpoch = 0;
   int _directorStateRequestToken = 0;
   sdk.StoryCue? _instantCue;
   bool _rollingInstantCue = false;
   int _instantCueToken = 0;
+  String? _instantCueError;
+  String? _lastInstantCueFocusHint;
   bool _conferLoading = false;
   int _conferToken = 0;
   bool _updatingDirectorBackstage = false;
   String? _directorConsultError;
+  String? _lastFailedConferMessage;
+  bool _lastConferFailureWasReroll = false;
+  ({String contextKey, String messageId})? _pendingConferOptimisticMsg;
   final Map<String, List<DirectorConferMessageVm>> _directorChatByContext =
       <String, List<DirectorConferMessageVm>>{};
   int _directorChatSeq = 0;
@@ -660,14 +775,22 @@ class StageSessionController extends ChangeNotifier {
       isDirectorDeskVisible && (_activeStage?.directorPreview ?? false);
   sdk.DirectorStateView? get directorState => _directorState;
   bool get directorStateLoading => _directorStateLoading;
+  String? get directorStateError => _directorStateError;
+  bool get isRefreshingDirectorCues => _refreshingDirectorCues;
+  bool get isDirectorBackstageBusy =>
+      _refreshingDirectorCues || (_directorState?.backstageRunning == true);
   int get directorContextEpoch => _directorContextEpoch;
   sdk.StoryCue? get instantCue => _instantCue;
   bool get rollingInstantCue => _rollingInstantCue;
+  String? get instantCueError => _instantCueError;
+  String? get lastInstantCueFocusHint => _lastInstantCueFocusHint;
   bool get conferLoading => _conferLoading;
   bool get isDirectorConsulting => _conferLoading || _rollingInstantCue;
   bool get isDirectorContextTransitioning =>
       _switchingSession || _pendingToggleUpdates > 0;
   String? get directorConsultError => _directorConsultError;
+  String? get lastFailedConferMessage => _lastFailedConferMessage;
+  bool get lastConferFailureWasReroll => _lastConferFailureWasReroll;
   bool get updatingDirectorBackstage => _updatingDirectorBackstage;
   List<DirectorConferMessageVm> get directorChatHistory {
     if (isDirectorContextTransitioning) {
@@ -911,10 +1034,12 @@ class StageSessionController extends ChangeNotifier {
       canReroll:
           !_isGenerating &&
           !isSwitchingSession &&
+          !_isSwitchingReplyVariant &&
+          !_stageSyncPending &&
+          !isAnyBackfillRunning &&
           _pendingDirectorPreview == null &&
           !_missingChatModelHint &&
-          stage.passages.length > 1 &&
-          !stage.passages.last.isUser,
+          canRerollLastPassage,
       pendingUserMessage: _pendingUserMessage,
       streaming: _streamingContent,
       errorMessage: _missingChatModelHint ? _noModel : _storyError,
@@ -954,6 +1079,22 @@ class StageSessionController extends ChangeNotifier {
     if (_isGenerating) {
       const message = '正在演绎中，请稍候';
       shell.showNotice(message);
+      return message;
+    }
+    if (_isSwitchingReplyVariant) {
+      const message = '正在切换回复版本，请稍候';
+      shell.showNotice(message);
+      return message;
+    }
+    if (_isMutatingPassage) {
+      const message = '正在更新正文，请稍候';
+      shell.showNotice(message);
+      return message;
+    }
+    if (_stageSyncPending) {
+      const message = '回复版本已切换但舞台尚未同步，正在重新同步，请稍候';
+      shell.showNotice(message);
+      unawaited(resyncActiveStage());
       return message;
     }
     if (isPreviewLoading) {
@@ -1113,6 +1254,16 @@ class StageSessionController extends ChangeNotifier {
     if (_isGenerating) {
       throw StateError('正在演绎中，请稍候');
     }
+    if (_isSwitchingReplyVariant) {
+      throw StateError('正在切换回复版本，请稍候');
+    }
+    if (_isMutatingPassage) {
+      throw StateError('正在更新正文，请稍候');
+    }
+    if (_stageSyncPending) {
+      unawaited(resyncActiveStage());
+      throw StateError('回复版本已切换但舞台尚未同步，请重新同步后再试');
+    }
     if (isPreviewLoading) {
       throw StateError('导演正在准备台本，请稍候');
     }
@@ -1219,6 +1370,7 @@ class StageSessionController extends ChangeNotifier {
       final sid = event.sessionId;
       if (_switchingSession ||
           _pendingToggleUpdates > 0 ||
+          _refreshingDirectorCues ||
           sid == null ||
           _activeStage?.session.id != sid) {
         return;
@@ -1228,15 +1380,32 @@ class StageSessionController extends ChangeNotifier {
       }
       return;
     }
+    if (event.kind == 'node_evolving') {
+      final sid = event.sessionId;
+      final nodeId = event.nodeId;
+      if (_switchingSession ||
+          sid == null ||
+          nodeId == null ||
+          _activeStage?.session.id != sid) {
+        return;
+      }
+      if (_evolvingNodeIds.add(nodeId)) {
+        _safeNotify();
+      }
+      return;
+    }
     if (event.kind == 'node_evolved') {
       final sid = event.sessionId;
       if (_switchingSession || sid == null || _activeStage?.session.id != sid) {
         return;
       }
+      final removedEvolving =
+          event.nodeId != null && _evolvingNodeIds.remove(event.nodeId);
       // 同一节点由手动补抽触发的伴生 node_evolved（返回前或返回后到达）：跳过局部覆写、重复提示与重复整局加载
       if ((event.nodeId != null &&
               _backfillingNodeIds.contains(event.nodeId)) ||
           _consumeBackfillEvolvedDedup(sid, event.nodeId)) {
+        if (removedEvolving) _safeNotify();
         return;
       }
       final stage = _activeStage!;
@@ -1253,6 +1422,8 @@ class StageSessionController extends ChangeNotifier {
             )
             .toList(growable: false);
         _activeStage = stage.copyWith(passages: nextPassages);
+        _safeNotify();
+      } else if (removedEvolving) {
         _safeNotify();
       }
       final changes = event.evolution?.worldChangesCount ?? 0;
@@ -1305,10 +1476,25 @@ class StageSessionController extends ChangeNotifier {
       if (_switchingSession || sid == null || _activeStage?.session.id != sid) {
         return;
       }
-      final msg = event.errorMessage?.trim() ?? '';
-      if (msg.isNotEmpty && msg.toLowerCase() != 'cancelled') {
+      final removedEvolving =
+          event.nodeId != null && _evolvingNodeIds.remove(event.nodeId);
+      // 同一节点由手动补抽触发的伴生 evolution_failed（返回前或返回后到达）：跳过重复报错提示与重复整局加载
+      if ((event.nodeId != null &&
+              _backfillingNodeIds.contains(event.nodeId)) ||
+          _consumeBackfillEvolvedDedup(sid, event.nodeId)) {
+        if (removedEvolving) _safeNotify();
+        return;
+      }
+      if (removedEvolving) _safeNotify();
+      final msg = event.error != null
+          ? formatApiError(event.error!)
+          : (event.errorMessage?.trim() ?? '');
+      final isCancelled =
+          event.error?.code == 'job.cancelled' ||
+          msg.toLowerCase() == 'cancelled';
+      if (msg.isNotEmpty && !isCancelled) {
         shell.showNotice('后台演化失败：$msg');
-        // 不凭通用失败事件伪造 chronicleStatus = failed，仅安全回读后端持久化段落状态
+        // 不凭通用失败事件伪造 chronicleStatus = failed，仅安全回读后端持久化段落状态与错误摘要
         final nodeId = event.nodeId;
         if (nodeId != null && !_isGenerating && _pendingToggleUpdates == 0) {
           final epoch = _sessionEpoch;
@@ -1328,11 +1514,14 @@ class StageSessionController extends ChangeNotifier {
                   final persisted = fresh.passages
                       .where((p) => p.id == nodeId)
                       .firstOrNull;
-                  if (persisted == null || persisted.chronicleStatus == null) {
+                  if (persisted == null ||
+                      (persisted.chronicleStatus == null &&
+                          persisted.evolution?.chronicleError == null)) {
                     return;
                   }
                   final cur = _activeStage!;
                   final persistedStatus = persisted.chronicleStatus;
+                  final persistedError = persisted.evolution?.chronicleError;
                   final nextPassages = cur.passages
                       .map((p) {
                         if (p.id != nodeId) return p;
@@ -1340,6 +1529,8 @@ class StageSessionController extends ChangeNotifier {
                         final nextEvo = existingEvo != null
                             ? existingEvo.copyWith(
                                 chronicleStatus: persistedStatus,
+                                chronicleError: persistedError,
+                                clearChronicleError: persistedError == null,
                               )
                             : persisted.evolution;
                         return p.copyWith(
@@ -1416,6 +1607,53 @@ class StageSessionController extends ChangeNotifier {
     targetSessionId: sessionId,
   );
 
+  void _applySwitchedStage(
+    StageStateVm next, {
+    required int epoch,
+    required bool selectStage,
+    required String? notice,
+  }) {
+    _stageSyncPending = false;
+    _resyncingStageFuture = null;
+    if (_storyError == _stageSyncPendingStoryError) {
+      _storyError = null;
+    }
+    _setActiveStage(next, resetBridge: true);
+    _syncedTaskRevision = shell.taskRevision;
+    _syncEvolvingNodesFromTasks(shell.activeTasks, notify: false);
+    if (next.session.snapshot?.sandbox != true) {
+      ++_sessionsRequestToken;
+      final idx = _sessions.indexWhere((s) => s.id == next.session.id);
+      if (idx >= 0) {
+        _sessions = [
+          for (var i = 0; i < _sessions.length; i++)
+            if (i == idx) next.session else _sessions[i],
+        ];
+      } else {
+        _sessions = <SessionSummaryVm>[next.session, ..._sessions];
+      }
+    }
+    if (_providersSynced) _missingChatModelHint = !_hasChatModel;
+    if (selectStage) shell.selectDestination(VelaDestination.stage);
+    if (notice != null) {
+      shell.showNotice('$notice「${next.session.activeBranchName}」');
+    }
+    final listToken = ++_sessionsRequestToken;
+    unawaited(
+      gateway
+          .listSessions()
+          .then((refreshed) {
+            if (!_disposed &&
+                epoch == _sessionEpoch &&
+                listToken == _sessionsRequestToken) {
+              _sessions = refreshed;
+              _safeNotify();
+            }
+          })
+          .catchError((_) {}),
+    );
+  }
+
   Future<void> _switchStage(
     Future<StageStateVm> Function() load,
     String failure, {
@@ -1432,7 +1670,16 @@ class StageSessionController extends ChangeNotifier {
     _pendingScenarioKvRefresh = false;
     final epoch = ++_sessionEpoch;
     _backfillingNodeIds.clear();
+    _evolvingNodeIds.clear();
     _recentBackfillCompleted.clear();
+    _isBatchBackfilling = false;
+    _batchBackfillDone = 0;
+    _batchBackfillTotal = 0;
+    _lastTurnFailure = null;
+    _replyVariants = ReplyVariantsVm.empty;
+    _isSwitchingReplyVariant = false;
+    _isMutatingPassage = false;
+    _replyVariantsRequestToken += 1;
     _revisingBelief = false;
     _clearDirectorPreview(notify: false, discardRemote: true);
     _resetDirectorDeskRuntime();
@@ -1446,51 +1693,62 @@ class StageSessionController extends ChangeNotifier {
       if (!await stopGenerating() || _disposed || epoch != _sessionEpoch) {
         return;
       }
+      unawaited(shell.refreshTasks().catchError((_) {}));
       final next = await load();
       if (_disposed || epoch != _sessionEpoch) {
         if (selectStage) _closeSandbox(next.session);
         return;
       }
-      _setActiveStage(next, resetBridge: true);
-      switched = true;
-      if (next.session.snapshot?.sandbox != true) {
-        ++_sessionsRequestToken;
-        final idx = _sessions.indexWhere((s) => s.id == next.session.id);
-        if (idx >= 0) {
-          _sessions = [
-            for (var i = 0; i < _sessions.length; i++)
-              if (i == idx) next.session else _sessions[i],
-          ];
-        } else {
-          _sessions = <SessionSummaryVm>[next.session, ..._sessions];
-        }
-      }
-      if (_providersSynced) _missingChatModelHint = !_hasChatModel;
-      if (selectStage) shell.selectDestination(VelaDestination.stage);
-      if (notice != null) {
-        shell.showNotice('$notice「${next.session.activeBranchName}」');
-      }
-      final listToken = ++_sessionsRequestToken;
-      unawaited(
-        gateway
-            .listSessions()
-            .then((refreshed) {
-              if (!_disposed &&
-                  epoch == _sessionEpoch &&
-                  listToken == _sessionsRequestToken) {
-                _sessions = refreshed;
-                _safeNotify();
-              }
-            })
-            .catchError((_) {}),
+      _applySwitchedStage(
+        next,
+        epoch: epoch,
+        selectStage: selectStage,
+        notice: notice,
       );
+      switched = true;
+    } on StageSwitchedReloadFailure catch (reloadFailure) {
+      if (!_disposed && epoch == _sessionEpoch && targetSessionId != null) {
+        try {
+          final recovered = await gateway.loadSession(targetSessionId);
+          if (_disposed || epoch != _sessionEpoch) {
+            if (selectStage) _closeSandbox(recovered.session);
+            return;
+          }
+          _applySwitchedStage(
+            recovered,
+            epoch: epoch,
+            selectStage: selectStage,
+            notice: notice,
+          );
+          switched = true;
+        } catch (_) {
+          if (!_disposed &&
+              epoch == _sessionEpoch &&
+              _activeStage?.session.id == targetSessionId) {
+            _stageSyncPending = true;
+            _storyError = _stageSyncPendingStoryError;
+            shell.showNotice(
+              '已${reloadFailure.actionLabel}，但刷新舞台失败，请先重新同步后再继续：${formatVelariaError(reloadFailure.cause)}',
+            );
+          } else if (!_disposed && epoch == _sessionEpoch) {
+            shell.showNotice(
+              '$failure：${formatVelariaError(reloadFailure.cause)}',
+            );
+          }
+        }
+      } else if (!_disposed && epoch == _sessionEpoch) {
+        shell.showNotice('$failure：${formatVelariaError(reloadFailure.cause)}');
+      }
     } catch (error) {
       if (!_disposed && epoch == _sessionEpoch) {
         shell.showNotice('$failure：$error');
       }
     } finally {
       if (!_disposed && epoch == _sessionEpoch) {
-        if (!switched && _activeStage != null && _starMapLoading) {
+        if (!switched &&
+            !_stageSyncPending &&
+            _activeStage != null &&
+            _starMapLoading) {
           _starMapLoading = false;
           if (_policy.enableSilentHistorian) {
             unawaited(_refreshStarMap(_activeStage!.session.id));
@@ -1502,6 +1760,10 @@ class StageSessionController extends ChangeNotifier {
         _switchingTargetSessionId = null;
         _loading = false;
         _switchingSession = false;
+        if (_activeStage != null && _syncedTaskRevision != shell.taskRevision) {
+          _syncedTaskRevision = shell.taskRevision;
+          _syncEvolvingNodesFromTasks(shell.activeTasks, notify: false);
+        }
         _safeNotify();
         if (shouldRefreshKv) {
           _scenarioKvRevision += 1;
@@ -1666,7 +1928,16 @@ class StageSessionController extends ChangeNotifier {
     _starMapSliceDebounce?.cancel();
     _starMapSliceDebounce = null;
     _backfillingNodeIds.clear();
+    _evolvingNodeIds.clear();
     _recentBackfillCompleted.clear();
+    _isBatchBackfilling = false;
+    _batchBackfillDone = 0;
+    _batchBackfillTotal = 0;
+    _lastTurnFailure = null;
+    _replyVariants = ReplyVariantsVm.empty;
+    _isSwitchingReplyVariant = false;
+    _isMutatingPassage = false;
+    _replyVariantsRequestToken += 1;
     _sessionEpoch += 1;
     _stageSnapshotVersion += 1;
     _sessionsRequestToken += 1;
@@ -1721,6 +1992,7 @@ class StageSessionController extends ChangeNotifier {
     required bool resetBridge,
     bool refreshBackstage = true,
     bool preserveBackstage = false,
+    bool? refreshVariants,
   }) {
     _stageSnapshotVersion += 1;
     final prev = _activeStage;
@@ -1834,6 +2106,7 @@ class StageSessionController extends ChangeNotifier {
     if (resetBridge) {
       _lastSafeMode = gateway.safeMode;
       _storyError = null;
+      _lastTurnFailure = null;
       _scenarioKvRevision = 0;
       _worldStateRefreshToken += 1;
       _pendingLocalScenarioKvEchoes = 0;
@@ -1904,6 +2177,358 @@ class StageSessionController extends ChangeNotifier {
       final silent = !directorContextChanged && _directorState != null;
       unawaited(refreshDirectorState(silent: silent));
     }
+    final shouldRefreshVariants = refreshVariants ?? refreshBackstage;
+    if (shouldRefreshVariants) {
+      final lastPassage = effective.passages.lastOrNull;
+      if (lastPassage == null || lastPassage.isUser) {
+        _replyVariantsRequestToken += 1;
+        _replyVariants = ReplyVariantsVm.empty;
+      } else {
+        if (_replyVariants.activeNodeId != lastPassage.id) {
+          _replyVariants = ReplyVariantsVm.empty;
+        }
+        unawaited(
+          _refreshReplyVariants(
+            effective.session.id,
+            _sessionEpoch,
+            branchId: effective.activeBranchId,
+            lastPassageId: lastPassage.id,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _refreshReplyVariants(
+    String sid,
+    int epoch, {
+    required String branchId,
+    required String? lastPassageId,
+  }) async {
+    final token = ++_replyVariantsRequestToken;
+    if (_disposed || !_ownsSession(sid, epoch)) return;
+    if (lastPassageId == null) {
+      if (_replyVariants.variants.isNotEmpty ||
+          _replyVariants.activeNodeId != null) {
+        _replyVariants = ReplyVariantsVm.empty;
+        _safeNotify();
+      }
+      return;
+    }
+    try {
+      final variants = await gateway.listReplyVariants(sid);
+      if (_disposed ||
+          token != _replyVariantsRequestToken ||
+          !_ownsSession(sid, epoch) ||
+          _activeStage?.activeBranchId != branchId ||
+          _activeStage?.passages.lastOrNull?.id != lastPassageId) {
+        return;
+      }
+      _replyVariants = variants;
+      _safeNotify();
+    } catch (_) {
+      if (!_disposed &&
+          token == _replyVariantsRequestToken &&
+          _ownsSession(sid, epoch) &&
+          _activeStage?.activeBranchId == branchId &&
+          _activeStage?.passages.lastOrNull?.id == lastPassageId &&
+          _replyVariants.activeNodeId != lastPassageId) {
+        _replyVariants = ReplyVariantsVm.empty;
+        _safeNotify();
+      }
+    }
+  }
+
+  /// 主动刷新当前会话末楼的同父兄弟回复候选列表。
+  Future<void> refreshReplyVariants() async {
+    final stage = _activeStage;
+    if (_disposed || stage == null || _switchingSession) return;
+    final last = stage.passages.lastOrNull;
+    if (last == null || last.isUser) {
+      _replyVariantsRequestToken += 1;
+      if (_replyVariants.variants.isNotEmpty ||
+          _replyVariants.activeNodeId != null) {
+        _replyVariants = ReplyVariantsVm.empty;
+        _safeNotify();
+      }
+      return;
+    }
+    await _refreshReplyVariants(
+      stage.session.id,
+      _sessionEpoch,
+      branchId: stage.activeBranchId,
+      lastPassageId: last.id,
+    );
+  }
+
+  static const String _stageSyncPendingStoryError =
+      '舞台状态已切换但刷新失败，请先重新同步后再继续';
+
+  void _refreshSessionsListInBackground(String sid, int epoch) {
+    final listToken = ++_sessionsRequestToken;
+    unawaited(
+      gateway
+          .listSessions()
+          .then((refreshed) {
+            if (!_disposed &&
+                _ownsSession(sid, epoch) &&
+                listToken == _sessionsRequestToken) {
+              _sessions = refreshed;
+              _safeNotify();
+            }
+          })
+          .catchError((_) {}),
+    );
+  }
+
+  /// 在后端已提交版本切换但舞台刷新失败后，重新拉取当前会话快照并恢复前后端一致。
+  Future<bool> resyncActiveStage({bool silentSuccess = false}) {
+    final inFlight = _resyncingStageFuture;
+    if (inFlight != null) return inFlight;
+    final stage = _activeStage;
+    if (_disposed || stage == null || _switchingSession) {
+      return Future<bool>.value(false);
+    }
+    final sid = stage.session.id;
+    final branchId = stage.activeBranchId;
+    final epoch = _sessionEpoch;
+    final toggleEpoch = _toggleEpoch;
+    late final Future<bool> job;
+    job = () async {
+      try {
+        final fresh = await gateway.loadSession(sid);
+        if (_disposed ||
+            !_ownsSession(sid, epoch) ||
+            _activeStage?.activeBranchId != branchId) {
+          return false;
+        }
+        _stageSyncPending = false;
+        if (_storyError == _stageSyncPendingStoryError) {
+          _storyError = null;
+        }
+        final branchChanged = fresh.activeBranchId != branchId;
+        if (branchChanged) {
+          _setActiveStage(
+            fresh,
+            resetBridge: true,
+            refreshBackstage: true,
+            preserveBackstage: false,
+            refreshVariants: false,
+          );
+          if (fresh.session.snapshot?.sandbox != true) {
+            final idx = _sessions.indexWhere((s) => s.id == fresh.session.id);
+            if (idx >= 0) {
+              _sessions = [
+                for (var i = 0; i < _sessions.length; i++)
+                  if (i == idx) fresh.session else _sessions[i],
+              ];
+            }
+          }
+        } else {
+          _applySameSessionSnapshot(
+            fresh,
+            toggleEpoch: toggleEpoch,
+            refreshBackstage: true,
+            preserveBackstage: true,
+            refreshVariants: false,
+          );
+        }
+        await _refreshReplyVariants(
+          sid,
+          epoch,
+          branchId: fresh.activeBranchId,
+          lastPassageId: fresh.passages.lastOrNull?.id,
+        );
+        _refreshSessionsListInBackground(sid, epoch);
+        if (!silentSuccess && !_disposed && _ownsSession(sid, epoch)) {
+          shell.showNotice('已重新同步至最新舞台内容，请确认后再继续');
+        }
+        _safeNotify();
+        return true;
+      } catch (error) {
+        if (!_disposed &&
+            _ownsSession(sid, epoch) &&
+            _activeStage?.activeBranchId == branchId) {
+          shell.showNotice('重新同步舞台失败：${formatVelariaError(error)}');
+          _safeNotify();
+        }
+        return false;
+      } finally {
+        if (identical(_resyncingStageFuture, job)) {
+          _resyncingStageFuture = null;
+        }
+      }
+    }();
+    _resyncingStageFuture = job;
+    return job;
+  }
+
+  /// 切换当前会话末楼至指定的同父兄弟回复版本，并同步刷新正文、世界投影、导演态与微前端桥快照。
+  Future<bool> selectReplyVariant(String nodeId) async {
+    final stage = _activeStage;
+    if (_disposed || stage == null || _switchingSession) return false;
+    if (_isGenerating) {
+      shell.showNotice('正在演绎中，暂不能切换回复版本');
+      return false;
+    }
+    if (isAnyBackfillRunning) {
+      shell.showNotice('史官补抽中，暂不能切换回复版本');
+      return false;
+    }
+    if (isPreviewLoading) {
+      shell.showNotice('导演正在准备台本，请稍候再切换回复版本');
+      return false;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍候');
+      return false;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍候');
+      return false;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
+      return false;
+    }
+    final targetId = nodeId.trim();
+    if (targetId.isEmpty || stage.passages.lastOrNull?.id == targetId) {
+      return false;
+    }
+    final sid = stage.session.id;
+    final branchId = stage.activeBranchId;
+    final epoch = _sessionEpoch;
+    final toggleEpoch = _toggleEpoch;
+    _clearInstantCue(notify: false);
+    _lastTurnFailure = null;
+    _storyError = null;
+    _pseudoStreamNodeId = null;
+    stopAudio();
+    cancelAnnotation();
+    _isSwitchingReplyVariant = true;
+    _safeNotify();
+    try {
+      final next = await gateway.selectReplyVariant(sid, targetId);
+      if (_disposed ||
+          !_ownsSession(sid, epoch) ||
+          _activeStage?.activeBranchId != branchId) {
+        return false;
+      }
+      _clearDirectorPreview(notify: false, discardRemote: true);
+      _stageSyncPending = false;
+      _applySameSessionSnapshot(
+        next,
+        toggleEpoch: toggleEpoch,
+        refreshBackstage: true,
+        preserveBackstage: true,
+        refreshVariants: false,
+      );
+      await _refreshReplyVariants(
+        sid,
+        epoch,
+        branchId: next.activeBranchId,
+        lastPassageId: next.passages.lastOrNull?.id,
+      );
+      _refreshSessionsListInBackground(sid, epoch);
+      return true;
+    } on ReplyVariantSwitchedReloadFailure catch (reloadFailure) {
+      if (_disposed ||
+          !_ownsSession(sid, epoch) ||
+          _activeStage?.activeBranchId != branchId) {
+        return false;
+      }
+      _clearDirectorPreview(notify: false, discardRemote: true);
+      try {
+        final recovered = await gateway.loadSession(sid);
+        if (_disposed ||
+            !_ownsSession(sid, epoch) ||
+            _activeStage?.activeBranchId != branchId) {
+          return false;
+        }
+        _stageSyncPending = false;
+        _applySameSessionSnapshot(
+          recovered,
+          toggleEpoch: toggleEpoch,
+          refreshBackstage: true,
+          preserveBackstage: true,
+          refreshVariants: false,
+        );
+        await _refreshReplyVariants(
+          sid,
+          epoch,
+          branchId: recovered.activeBranchId,
+          lastPassageId: recovered.passages.lastOrNull?.id,
+        );
+        _refreshSessionsListInBackground(sid, epoch);
+        return true;
+      } catch (_) {
+        if (!_disposed &&
+            _ownsSession(sid, epoch) &&
+            _activeStage?.activeBranchId == branchId) {
+          _stageSyncPending = true;
+          _storyError = _stageSyncPendingStoryError;
+          shell.showNotice(
+            '已切换回复版本，但刷新舞台失败，请先重新同步后再继续：${formatVelariaError(reloadFailure.cause)}',
+          );
+        }
+        return false;
+      }
+    } catch (error) {
+      if (!_disposed && _ownsSession(sid, epoch)) {
+        shell.showNotice('切换回复版本失败：${formatVelariaError(error)}');
+      }
+      return false;
+    } finally {
+      if (!_disposed && epoch == _sessionEpoch) {
+        _isSwitchingReplyVariant = false;
+        _safeNotify();
+      }
+    }
+  }
+
+  /// 按方向步进切换末楼候选版本（`-1` 上一版 / `+1` 下一版）。
+  Future<bool> stepReplyVariant(int delta) async {
+    if (delta == 0) return false;
+    final stage = _activeStage;
+    if (_disposed || stage == null || _switchingSession) return false;
+    if (_isGenerating) {
+      shell.showNotice('正在演绎中，暂不能切换回复版本');
+      return false;
+    }
+    if (isAnyBackfillRunning) {
+      shell.showNotice('史官补抽中，暂不能切换回复版本');
+      return false;
+    }
+    if (isPreviewLoading) {
+      shell.showNotice('导演正在准备台本，请稍候再切换回复版本');
+      return false;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍候');
+      return false;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍候');
+      return false;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
+      return false;
+    }
+    final variants = _replyVariants;
+    final lastId = stage.passages.lastOrNull?.id;
+    if (lastId == null ||
+        variants.activeNodeId != lastId ||
+        variants.variants.length <= 1) {
+      return false;
+    }
+    final nextIndex = variants.safeActiveIndex + delta;
+    if (nextIndex < 0 || nextIndex >= variants.variants.length) {
+      return false;
+    }
+    return selectReplyVariant(variants.variants[nextIndex].nodeId);
   }
 
   /// 同会话异步返回完整 `StageStateVm` 时的视角代次守卫：
@@ -1913,6 +2538,7 @@ class StageSessionController extends ChangeNotifier {
     required int toggleEpoch,
     bool refreshBackstage = true,
     bool preserveBackstage = false,
+    bool? refreshVariants,
   }) {
     final cur = _activeStage;
     if (cur != null &&
@@ -1932,6 +2558,7 @@ class StageSessionController extends ChangeNotifier {
         resetBridge: false,
         refreshBackstage: refreshBackstage,
         preserveBackstage: true,
+        refreshVariants: refreshVariants,
       );
       if (_pendingToggleUpdates == 0) {
         unawaited(refreshActiveStageIfOpen());
@@ -1943,6 +2570,7 @@ class StageSessionController extends ChangeNotifier {
       resetBridge: false,
       refreshBackstage: refreshBackstage,
       preserveBackstage: preserveBackstage,
+      refreshVariants: refreshVariants,
     );
   }
 
@@ -1959,6 +2587,10 @@ class StageSessionController extends ChangeNotifier {
           snapshotVersion != _stageSnapshotVersion) {
         return;
       }
+      _stageSyncPending = false;
+      if (_storyError == _stageSyncPendingStoryError) {
+        _storyError = null;
+      }
       _setActiveStage(fresh, resetBridge: false, preserveBackstage: true);
       _safeNotify();
     } catch (_) {}
@@ -1966,7 +2598,12 @@ class StageSessionController extends ChangeNotifier {
 
   Future<SendMessageOutcome> _runGeneration({
     required String taskDetail,
+    required DirectorPreviewActionKind action,
+    required StageTurnFailureOrigin failureOrigin,
     String? pendingUserMessage,
+    String? retryOutcomeBrief,
+    String? retryGuidance,
+    bool retryPendingUser = false,
     bool isRegenerating = false,
     bool skipReply = false,
     bool hasPreStateMutation = false,
@@ -1980,6 +2617,35 @@ class StageSessionController extends ChangeNotifier {
     invoke,
   }) async {
     final stage = _activeStage;
+    if (isAnyBackfillRunning) {
+      shell.showNotice('史官补抽中，请稍后再发送');
+      if (onAccepted != null && !onAccepted.isCompleted) {
+        onAccepted.completeError(StateError('史官补抽中，请稍后再发送'));
+      }
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍候');
+      if (onAccepted != null && !onAccepted.isCompleted) {
+        onAccepted.completeError(StateError('正在切换回复版本，请稍候'));
+      }
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍候');
+      if (onAccepted != null && !onAccepted.isCompleted) {
+        onAccepted.completeError(StateError('正在更新正文，请稍候'));
+      }
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
+      if (onAccepted != null && !onAccepted.isCompleted) {
+        onAccepted.completeError(StateError('回复版本已切换但舞台尚未同步，请稍候'));
+      }
+      return SendMessageOutcome.cancelledOrStale;
+    }
     if (stage == null || _isGenerating || isSwitchingSession) {
       if (onAccepted != null && !onAccepted.isCompleted) {
         onAccepted.completeError(
@@ -1994,6 +2660,7 @@ class StageSessionController extends ChangeNotifier {
     }
 
     final sessionId = stage.session.id;
+    final branchId = stage.activeBranchId;
     final queueKey = _queueKey!;
     final epoch = _sessionEpoch;
     final toggleEpoch = _toggleEpoch;
@@ -2010,6 +2677,7 @@ class StageSessionController extends ChangeNotifier {
     }
     _pseudoStreamNodeId = null;
     _storyError = null;
+    _lastTurnFailure = null;
     _isGenerating = true;
     _isRegenerating = isRegenerating;
     _pendingUserMessage = pendingUserMessage;
@@ -2155,11 +2823,24 @@ class StageSessionController extends ChangeNotifier {
         next,
         toggleEpoch: toggleEpoch,
         preserveBackstage: true,
+        refreshVariants: false,
       );
       if (_pseudoStreamNodeId != null) _safeNotify();
       outcome = reason == null || reason == FinishReasonKind.stop
           ? SendMessageOutcome.sent
           : SendMessageOutcome.cancelledOrStale;
+      final lastPassage = next.passages.lastOrNull;
+      if (lastPassage == null || lastPassage.isUser) {
+        _replyVariantsRequestToken += 1;
+        _replyVariants = ReplyVariantsVm.empty;
+      } else {
+        await _refreshReplyVariants(
+          sessionId,
+          epoch,
+          branchId: next.activeBranchId,
+          lastPassageId: lastPassage.id,
+        );
+      }
       try {
         final listToken = ++_sessionsRequestToken;
         final refreshed = await gateway.listSessions();
@@ -2184,6 +2865,37 @@ class StageSessionController extends ChangeNotifier {
           streamUserReverted ||
           (error is AcceptedMessageFailure && error.userReverted);
       final stoppedByUser = _stoppedByUserToken == token;
+      final apiErr = extractApiError(error);
+      final formattedError = formatVelariaError(error);
+      final isCancelledError =
+          stoppedByUser || apiErr?.code == 'job.cancelled';
+      final isPreviewStale =
+          apiErr?.code == 'director.preview_stale' ||
+          error.toString().contains('director.preview_stale');
+      final isModelMissing =
+          apiErr?.code == 'model.missing' ||
+          error.toString().contains('model.missing');
+
+      void recordFailure({required bool reverted}) {
+        if (isCancelledError || isPreviewStale) return;
+        if (isModelMissing) {
+          _missingChatModelHint = true;
+        }
+        _lastTurnFailure = StageTurnFailure(
+          sessionId: sessionId,
+          branchId: _activeStage?.activeBranchId ?? branchId,
+          summary: formattedError,
+          action: action,
+          origin: failureOrigin,
+          apiError: apiErr,
+          content: pendingUserMessage,
+          outcomeBrief: retryOutcomeBrief,
+          guidance: retryGuidance,
+          retryPendingUser: retryPendingUser,
+          userReverted: reverted,
+        );
+      }
+
       if (isReverted &&
           pendingUserMessage != null &&
           (token == _generationToken || stoppedByUser) &&
@@ -2194,6 +2906,7 @@ class StageSessionController extends ChangeNotifier {
           return SendMessageOutcome.cancelledOrStale;
         }
         if (stoppedByUser) _stoppedByUserToken = null;
+        recordFailure(reverted: true);
         if (revertedNotice != null) {
           shell.showNotice(revertedNotice);
         }
@@ -2213,33 +2926,28 @@ class StageSessionController extends ChangeNotifier {
             return SendMessageOutcome.cancelledOrStale;
           }
           if (pendingUserMessage != null) {
-            shell.showNotice('消息已保存，回复失败 · $error');
+            recordFailure(reverted: false);
+            shell.showNotice('消息已保存，回复失败 · $formattedError');
             return SendMessageOutcome.replyFailed;
           }
         }
         outcome = receivedAnyToken
             ? SendMessageOutcome.cancelledOrStale
             : SendMessageOutcome.failed;
-        final isPreviewStale =
-            (error is sdk.ApiFailure &&
-                error.error.code == 'director.preview_stale') ||
-            error.toString().contains('director.preview_stale');
-        final isModelMissing =
-            (error is sdk.ApiFailure && error.error.code == 'model.missing') ||
-            error.toString().contains('model.missing');
         if (isPreviewStale) {
           _clearDirectorPreview(notify: true);
           shell.showNotice('导演预审已过期，请重新试戏或直接开拍');
         } else if (isModelMissing) {
           _missingChatModelHint = true;
-          final msg = error is sdk.ApiFailure ? error.error.message.trim() : '';
+          final msg = apiErr?.message.trim() ?? '';
           shell.showNotice(msg.isEmpty ? '尚未配置对话模型，请先前往设置配置。' : msg);
-        } else if (error is sdk.ApiFailure &&
-            error.error.code == 'provider.content_filter') {
-          final msg = error.error.message.trim();
+        } else if (apiErr?.code == 'provider.content_filter') {
+          recordFailure(reverted: false);
+          final msg = apiErr!.message.trim();
           shell.showNotice(msg.isEmpty ? '服务商的内容策略拦截了本次回应，未返回正文。' : msg);
         } else {
-          shell.showNotice('生成未能完成：$error');
+          recordFailure(reverted: false);
+          shell.showNotice('生成未能完成：$formattedError');
         }
       }
     } finally {
@@ -2255,9 +2963,10 @@ class StageSessionController extends ChangeNotifier {
         _streamingThinking = '';
         _streamingToolStatus = null;
         final succeeded = outcome == SendMessageOutcome.sent;
-        if (outcome == SendMessageOutcome.failed ||
-            outcome == SendMessageOutcome.replyFailed ||
-            outcome == SendMessageOutcome.reverted) {
+        if ((outcome == SendMessageOutcome.failed ||
+                outcome == SendMessageOutcome.replyFailed ||
+                outcome == SendMessageOutcome.reverted) &&
+            _storyError == null) {
           _storyError = outcome == SendMessageOutcome.reverted
               ? '回复未完成，本次发送已撤销'
               : '生成未能完成，请稍后重试';
@@ -2279,7 +2988,7 @@ class StageSessionController extends ChangeNotifier {
     return outcome;
   }
 
-  void _clearDirectorPreview({
+  Future<bool>? _clearDirectorPreview({
     bool notify = false,
     bool discardRemote = false,
     String? notice,
@@ -2296,15 +3005,16 @@ class StageSessionController extends ChangeNotifier {
         prev.outcomeBrief,
       );
     }
+    Future<bool>? pendingDiscard;
     if (prev != null && discardRemote) {
-      unawaited(
-        gateway
-            .discardDirectorPreview(
-              prev.sessionId,
-              previewId: prev.result?.previewId,
-            )
-            .catchError((_) => false),
-      );
+      // 加载中（含「换一版」在途）传 previewId: null 按会话取消在途请求，避免拿旧 previewId 匹配失败。
+      pendingDiscard = gateway
+          .discardDirectorPreview(
+            prev.sessionId,
+            previewId: prev.isLoading ? null : prev.result?.previewId,
+          )
+          .catchError((_) => false);
+      unawaited(pendingDiscard);
     }
     if (prev != null && notice != null && !_disposed) {
       shell.showNotice(notice);
@@ -2312,6 +3022,7 @@ class StageSessionController extends ChangeNotifier {
     if (prev != null && notify) {
       _safeNotify();
     }
+    return pendingDiscard;
   }
 
   Future<void> requestDirectorPreview({
@@ -2320,11 +3031,30 @@ class StageSessionController extends ChangeNotifier {
     String? outcomeBrief,
     String? guidance,
     sdk.CognitivePatch? prePatch,
+    bool retryPendingUser = false,
     String? avoidSummary,
     DirectorPreviewSource source = DirectorPreviewSource.externalAction,
     bool preservePreviousQueue = false,
+    bool preserveResultOnFailure = false,
   }) async {
     final stage = _activeStage;
+    if (isAnyBackfillRunning) {
+      shell.showNotice('史官补抽中，请稍后再发送');
+      return;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍候');
+      return;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍候');
+      return;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
+      return;
+    }
     if (stage == null ||
         _switchingSession ||
         _isGenerating ||
@@ -2332,8 +3062,9 @@ class StageSessionController extends ChangeNotifier {
       return;
     }
     final prev = _pendingDirectorPreview;
+    final keptResult = preserveResultOnFailure ? prev?.result : null;
     if (prev != null) {
-      if (prev.result != null) {
+      if (!preserveResultOnFailure && prev.result != null) {
         unawaited(
           gateway
               .discardDirectorPreview(
@@ -2353,6 +3084,7 @@ class StageSessionController extends ChangeNotifier {
         );
       }
     }
+    _lastTurnFailure = null;
     final sid = stage.session.id;
     final branchId = stage.activeBranchId;
     final epoch = _sessionEpoch;
@@ -2381,7 +3113,13 @@ class StageSessionController extends ChangeNotifier {
       outcomeBrief: normalizedBrief,
       guidance: normalizedGuidance,
       prePatch: prePatch,
+      retryPendingUser: retryPendingUser,
       isLoading: true,
+      result: keptResult,
+      lastAvoidSummary: avoidSummary,
+      previewInvalidated: keptResult != null
+          ? (prev?.previewInvalidated ?? false)
+          : false,
     );
     _safeNotify();
     try {
@@ -2390,6 +3128,7 @@ class StageSessionController extends ChangeNotifier {
         content: normalizedContent,
         guidance: normalizedGuidance,
         regenerate: action == DirectorPreviewActionKind.regenerateLast,
+        retryPendingUser: retryPendingUser,
         avoidSummary: avoidSummary,
       );
       if (_disposed ||
@@ -2407,6 +3146,8 @@ class StageSessionController extends ChangeNotifier {
       _pendingDirectorPreview = _pendingDirectorPreview?.copyWith(
         isLoading: false,
         result: result,
+        clearError: true,
+        previewInvalidated: false,
       );
       _safeNotify();
     } catch (error) {
@@ -2415,23 +3156,56 @@ class StageSessionController extends ChangeNotifier {
           !_ownsSession(sid, epoch)) {
         return;
       }
-      final failed = _pendingDirectorPreview;
-      _pendingDirectorPreview = null;
-      if (failed != null &&
-          failed.source == DirectorPreviewSource.queue &&
-          failed.content != null) {
-        _restoreQueuedItem(
-          (failed.sessionId, failed.branchId),
-          failed.content!,
-          failed.outcomeBrief,
+      final formatted = formatVelariaError(error);
+      final current = _pendingDirectorPreview;
+      if (current != null) {
+        _pendingDirectorPreview = current.copyWith(
+          isLoading: false,
+          errorMessage: formatted,
+          lastAvoidSummary: avoidSummary ?? current.lastAvoidSummary,
+          previewInvalidated: current.result != null,
         );
       }
-      shell.showNotice('导演试戏预审失败：$error');
+      shell.showNotice('导演试戏预审失败：$formatted');
       _safeNotify();
     }
   }
 
-  Future<void> rerollDirectorPreview({String? avoidSummary}) async {
+  Future<void> rerollDirectorPreview({
+    String? avoidSummary,
+    String? contentOverride,
+    String? outcomeBriefOverride,
+    bool clearOutcomeBrief = false,
+  }) async {
+    final pending = _pendingDirectorPreview;
+    if (pending == null || pending.isLoading) return;
+    final effectiveContent = contentOverride ?? pending.content;
+    final effectiveBrief = clearOutcomeBrief
+        ? null
+        : (outcomeBriefOverride ?? pending.outcomeBrief);
+    final effectiveGuidance = clearOutcomeBrief
+        ? (pending.action == DirectorPreviewActionKind.sendMessage
+              ? null
+              : pending.guidance)
+        : (outcomeBriefOverride != null &&
+                  pending.action == DirectorPreviewActionKind.sendMessage
+              ? outcomeBriefOverride
+              : pending.guidance);
+    await requestDirectorPreview(
+      action: pending.action,
+      content: effectiveContent,
+      outcomeBrief: effectiveBrief,
+      guidance: effectiveGuidance,
+      prePatch: pending.prePatch,
+      retryPendingUser: pending.retryPendingUser,
+      avoidSummary: avoidSummary,
+      source: pending.source,
+      preservePreviousQueue: true,
+      preserveResultOnFailure: pending.result != null,
+    );
+  }
+
+  Future<void> retryDirectorPreview() async {
     final pending = _pendingDirectorPreview;
     if (pending == null || pending.isLoading) return;
     await requestDirectorPreview(
@@ -2440,9 +3214,11 @@ class StageSessionController extends ChangeNotifier {
       outcomeBrief: pending.outcomeBrief,
       guidance: pending.guidance,
       prePatch: pending.prePatch,
-      avoidSummary: avoidSummary,
+      retryPendingUser: pending.retryPendingUser,
+      avoidSummary: pending.lastAvoidSummary,
       source: pending.source,
       preservePreviousQueue: true,
+      preserveResultOnFailure: pending.result != null,
     );
   }
 
@@ -2451,6 +3227,23 @@ class StageSessionController extends ChangeNotifier {
   }) async {
     final pending = _pendingDirectorPreview;
     if (pending == null || pending.isLoading || pending.result == null) {
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (isAnyBackfillRunning) {
+      shell.showNotice('史官补抽中，请稍后再发送');
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍候');
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍候');
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
       return SendMessageOutcome.cancelledOrStale;
     }
     final stage = _activeStage;
@@ -2464,7 +3257,19 @@ class StageSessionController extends ChangeNotifier {
       );
       return SendMessageOutcome.cancelledOrStale;
     }
-    final previewId = pending.result!.previewId;
+    final previewId = pending.previewInvalidated
+        ? null
+        : pending.result!.previewId;
+    final effectiveOverride =
+        override ??
+        (pending.previewInvalidated
+            ? sdk.DirectorBriefPatch(
+                dramaticFocus: stage.directorMode == sdk.DirectorMode.stagehand
+                    ? null
+                    : pending.result!.brief.dramaticFocus,
+                adjudication: pending.result!.brief.adjudication,
+              )
+            : null);
     _directorPreviewToken += 1;
     _pendingDirectorPreview = null;
     _safeNotify();
@@ -2474,17 +3279,92 @@ class StageSessionController extends ChangeNotifier {
         outcomeBrief: pending.outcomeBrief,
         prePatch: pending.prePatch,
         directorPreviewId: previewId,
-        directorBriefOverride: override,
+        directorBriefOverride: effectiveOverride,
         source: pending.source,
       ),
       DirectorPreviewActionKind.nextTurn => _executeNextTurn(
         directorPreviewId: previewId,
-        directorBriefOverride: override,
+        directorBriefOverride: effectiveOverride,
+        retryPendingUser: pending.retryPendingUser,
       ),
       DirectorPreviewActionKind.regenerateLast => _executeRegenerateLast(
         guidance: pending.guidance,
         directorPreviewId: previewId,
-        directorBriefOverride: override,
+        directorBriefOverride: effectiveOverride,
+      ),
+    };
+    if ((outcome == SendMessageOutcome.failed ||
+            outcome == SendMessageOutcome.reverted) &&
+        pending.action == DirectorPreviewActionKind.sendMessage &&
+        pending.source == DirectorPreviewSource.queue &&
+        pending.content != null &&
+        !_disposed) {
+      _restoreQueuedItem(
+        (pending.sessionId, pending.branchId),
+        pending.content!,
+        pending.outcomeBrief,
+      );
+      _safeNotify();
+    }
+    return outcome;
+  }
+
+  Future<SendMessageOutcome> skipDirectorPreviewAndExecute({
+    String? contentOverride,
+    String? outcomeBriefOverride,
+    bool clearOutcomeBrief = false,
+  }) async {
+    final pending = _pendingDirectorPreview;
+    if (pending == null || pending.isLoading) {
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (isAnyBackfillRunning) {
+      shell.showNotice('史官补抽中，请稍后再发送');
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍候');
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍候');
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    final stage = _activeStage;
+    if (stage == null ||
+        stage.session.id != pending.sessionId ||
+        stage.activeBranchId != pending.branchId) {
+      _clearDirectorPreview(
+        notify: true,
+        discardRemote: true,
+        notice: '会话状态已变更，原导演预审已清除',
+      );
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    _directorPreviewToken += 1;
+    _pendingDirectorPreview = null;
+    _safeNotify();
+    final effectiveContent = contentOverride ?? pending.content ?? '';
+    final effectiveBrief = clearOutcomeBrief
+        ? null
+        : (outcomeBriefOverride ?? pending.outcomeBrief);
+    final outcome = await switch (pending.action) {
+      DirectorPreviewActionKind.sendMessage => _executeSendMessage(
+        effectiveContent,
+        outcomeBrief: effectiveBrief,
+        prePatch: pending.prePatch,
+        source: pending.source,
+      ),
+      DirectorPreviewActionKind.nextTurn => _executeNextTurn(
+        retryPendingUser: pending.retryPendingUser,
+      ),
+      DirectorPreviewActionKind.regenerateLast => _executeRegenerateLast(
+        guidance: pending.guidance,
       ),
     };
     if ((outcome == SendMessageOutcome.failed ||
@@ -2504,14 +3384,22 @@ class StageSessionController extends ChangeNotifier {
   }
 
   Future<void> discardDirectorPreview() async {
-    _clearDirectorPreview(notify: true, discardRemote: true);
+    final pendingDiscard = _clearDirectorPreview(
+      notify: true,
+      discardRemote: true,
+    );
+    if (pendingDiscard != null) {
+      await pendingDiscard;
+    }
   }
 
   void _clearInstantCue({bool notify = true}) {
     _instantCueToken += 1;
-    final changed = _instantCue != null || _rollingInstantCue;
+    final changed =
+        _instantCue != null || _rollingInstantCue || _instantCueError != null;
     _instantCue = null;
     _rollingInstantCue = false;
+    _instantCueError = null;
     if (notify && changed) _safeNotify();
   }
 
@@ -2521,23 +3409,48 @@ class StageSessionController extends ChangeNotifier {
   }) {
     _directorContextEpoch += 1;
     _directorStateRequestToken += 1;
+    _refreshCuesToken += 1;
     _instantCueToken += 1;
     _conferToken += 1;
+    final pendingOptimistic = _pendingConferOptimisticMsg;
+    var removedPendingOptimistic = false;
+    if (pendingOptimistic != null) {
+      final list = _directorChatByContext[pendingOptimistic.contextKey];
+      if (list != null) {
+        final before = list.length;
+        list.removeWhere((m) => m.id == pendingOptimistic.messageId);
+        removedPendingOptimistic = list.length != before;
+      }
+      _pendingConferOptimisticMsg = null;
+    }
     final changed =
+        removedPendingOptimistic ||
         _directorState != null ||
         _directorStateLoading != loading ||
+        _directorStateError != null ||
+        _refreshingDirectorCues ||
         _instantCue != null ||
         _rollingInstantCue ||
+        _instantCueError != null ||
+        _lastInstantCueFocusHint != null ||
         _conferLoading ||
         _updatingDirectorBackstage ||
-        _directorConsultError != null;
+        _directorConsultError != null ||
+        _lastFailedConferMessage != null ||
+        _lastConferFailureWasReroll;
     _directorState = null;
     _directorStateLoading = loading;
+    _directorStateError = null;
+    _refreshingDirectorCues = false;
     _instantCue = null;
     _rollingInstantCue = false;
+    _instantCueError = null;
+    _lastInstantCueFocusHint = null;
     _conferLoading = false;
     _updatingDirectorBackstage = false;
     _directorConsultError = null;
+    _lastFailedConferMessage = null;
+    _lastConferFailureWasReroll = false;
     if (notify && changed) _safeNotify();
   }
 
@@ -2555,6 +3468,7 @@ class StageSessionController extends ChangeNotifier {
     final token = ++_directorStateRequestToken;
     if (!silent) {
       _directorStateLoading = true;
+      _directorStateError = null;
       _safeNotify();
     }
     try {
@@ -2569,6 +3483,7 @@ class StageSessionController extends ChangeNotifier {
       }
       _directorState = view;
       _directorStateLoading = false;
+      _directorStateError = null;
       _safeNotify();
     } catch (error) {
       if (_disposed ||
@@ -2578,10 +3493,120 @@ class StageSessionController extends ChangeNotifier {
         return;
       }
       _directorStateLoading = false;
+      final formatted = formatVelariaError(error);
+      _directorStateError = formatted;
       if (!silent) {
-        shell.showNotice('读取导演席状态失败：$error');
+        shell.showNotice('读取导演席状态失败：$formatted');
       }
       _safeNotify();
+    }
+  }
+
+  Future<bool> refreshDirectorCues() async {
+    final stage = _activeStage;
+    if (_disposed ||
+        stage == null ||
+        !isDirectorDeskVisible ||
+        stage.directorMode == sdk.DirectorMode.stagehand ||
+        isDirectorContextTransitioning ||
+        isDirectorBackstageBusy) {
+      return false;
+    }
+    final sid = stage.session.id;
+    final branchId = stage.activeBranchId;
+    final epoch = _sessionEpoch;
+    final directorEpoch = _directorContextEpoch;
+    final token = ++_refreshCuesToken;
+    _refreshingDirectorCues = true;
+    _directorStateError = null;
+    _safeNotify();
+    try {
+      final view = await gateway.refreshDirectorCues(sid);
+      if (_disposed ||
+          directorEpoch != _directorContextEpoch ||
+          token != _refreshCuesToken ||
+          !_ownsSession(sid, epoch) ||
+          _activeStage?.activeBranchId != branchId ||
+          !isDirectorDeskVisible) {
+        return false;
+      }
+      _directorStateRequestToken += 1;
+      _directorState = view;
+      _directorStateLoading = false;
+      _directorStateError = null;
+      _refreshingDirectorCues = false;
+      _safeNotify();
+      return true;
+    } catch (error) {
+      if (_disposed ||
+          directorEpoch != _directorContextEpoch ||
+          token != _refreshCuesToken ||
+          !_ownsSession(sid, epoch) ||
+          _activeStage?.activeBranchId != branchId) {
+        return false;
+      }
+      _refreshingDirectorCues = false;
+      final errorCode = error is sdk.ApiFailure
+          ? error.error.code.trim().toLowerCase()
+          : '';
+      final formatted = formatVelariaError(error);
+      final lowerFormatted = formatted.trim().toLowerCase();
+      final isCancelled =
+          errorCode == 'job.cancelled' ||
+          errorCode == 'cancelled' ||
+          lowerFormatted == 'cancelled';
+      final isBusy = errorCode == 'director.backstage_busy';
+      final isStale = errorCode == 'generation.stale';
+      final isTransientNonError = isCancelled || isBusy || isStale;
+      try {
+        final synced = await gateway.directorState(sid);
+        if (!_disposed &&
+            directorEpoch == _directorContextEpoch &&
+            token == _refreshCuesToken &&
+            _ownsSession(sid, epoch) &&
+            _activeStage?.activeBranchId == branchId &&
+            isDirectorDeskVisible) {
+          _directorStateRequestToken += 1;
+          _directorState = synced;
+          _directorStateLoading = false;
+          _directorStateError = null;
+        }
+      } catch (_) {
+        if (!_disposed &&
+            directorEpoch == _directorContextEpoch &&
+            token == _refreshCuesToken &&
+            _ownsSession(sid, epoch) &&
+            _activeStage?.activeBranchId == branchId &&
+            !isTransientNonError) {
+          final prev = _directorState;
+          if (prev != null) {
+            _directorState = sdk.DirectorStateView(
+              backstage: prev.backstage,
+              backstageRunning: false,
+              backstageError: formatted,
+              clockThreads: prev.clockThreads,
+            );
+          } else {
+            _directorStateError = formatted;
+          }
+        }
+      }
+      if (!_disposed &&
+          directorEpoch == _directorContextEpoch &&
+          token == _refreshCuesToken &&
+          _ownsSession(sid, epoch)) {
+        if (isCancelled) {
+          shell.showNotice('已取消刷新待命切口');
+        } else if (isBusy) {
+          shell.showNotice('幕后编剧正在准备中，请稍候');
+        } else if (isStale) {
+          shell.showNotice('剧情已更新，本次切口刷新已自动跳过');
+        } else {
+          shell.showNotice('刷新待命切口失败：$formatted');
+        }
+        _safeNotify();
+      }
+      return false;
     }
   }
 
@@ -2617,6 +3642,10 @@ class StageSessionController extends ChangeNotifier {
         content: trimmed,
       ),
     );
+    _pendingConferOptimisticMsg = (
+      contextKey: contextKey,
+      messageId: userMsgId,
+    );
     _directorConsultError = null;
     _conferLoading = true;
     _safeNotify();
@@ -2626,6 +3655,9 @@ class StageSessionController extends ChangeNotifier {
         message: trimmed,
         history: history,
       );
+      if (_pendingConferOptimisticMsg?.messageId == userMsgId) {
+        _pendingConferOptimisticMsg = null;
+      }
       if (_disposed ||
           directorEpoch != _directorContextEpoch ||
           token != _conferToken ||
@@ -2647,10 +3679,15 @@ class StageSessionController extends ChangeNotifier {
               proposal: res.proposal,
             ),
           );
+      _lastFailedConferMessage = null;
+      _lastConferFailureWasReroll = false;
       _conferLoading = false;
       _safeNotify();
       return true;
     } catch (error) {
+      if (_pendingConferOptimisticMsg?.messageId == userMsgId) {
+        _pendingConferOptimisticMsg = null;
+      }
       _directorChatByContext[contextKey]?.removeWhere((m) => m.id == userMsgId);
       if (_disposed ||
           directorEpoch != _directorContextEpoch ||
@@ -2659,7 +3696,102 @@ class StageSessionController extends ChangeNotifier {
         return false;
       }
       _conferLoading = false;
-      _directorConsultError = '导演耳麦回复失败：$error';
+      _lastFailedConferMessage = trimmed;
+      _lastConferFailureWasReroll = false;
+      final formatted = formatVelariaError(error);
+      _directorConsultError = '导演耳麦回复失败：$formatted';
+      shell.showNotice(_directorConsultError!);
+      _safeNotify();
+      return false;
+    }
+  }
+
+  /// 重 roll 耳麦对话列表中的最后一条导演回复：取前一条玩家提问及此前历史重发，
+  /// 成功后原地替换；失败时保留原有导演建议卡不销毁，仅展示错误并允许再试。
+  Future<bool> rerollLastDirectorConfer() async {
+    final stage = _activeStage;
+    if (stage == null ||
+        isDirectorConsulting ||
+        isDirectorContextTransitioning ||
+        !isDirectorDeskVisible) {
+      return false;
+    }
+    final sid = stage.session.id;
+    final branchId = stage.activeBranchId;
+    final contextKey = _directorContextKeyFor(stage);
+    final list = _directorChatByContext[contextKey];
+    if (list == null || list.length < 2) return false;
+    var targetIdx = -1;
+    for (var i = list.length - 1; i >= 1; i--) {
+      if (list[i].role == 'assistant' && list[i - 1].role == 'user') {
+        targetIdx = i;
+        break;
+      }
+    }
+    if (targetIdx < 1) return false;
+    final targetId = list[targetIdx].id;
+    final prompt = list[targetIdx - 1].content.trim();
+    if (prompt.isEmpty) return false;
+    final priorStart = (targetIdx - 1) > 16 ? (targetIdx - 1) - 16 : 0;
+    final history = list
+        .sublist(priorStart, targetIdx - 1)
+        .map((m) => m.toSdkTurn())
+        .toList(growable: false);
+
+    final epoch = _sessionEpoch;
+    final directorEpoch = _directorContextEpoch;
+    final token = ++_conferToken;
+    _directorConsultError = null;
+    _conferLoading = true;
+    _safeNotify();
+    try {
+      final res = await gateway.conferDirector(
+        sid,
+        message: prompt,
+        history: history,
+      );
+      if (_disposed ||
+          directorEpoch != _directorContextEpoch ||
+          token != _conferToken ||
+          !_ownsSession(sid, epoch) ||
+          _activeStage?.activeBranchId != branchId ||
+          !isDirectorDeskVisible) {
+        return false;
+      }
+      final currentList = _directorChatByContext[contextKey];
+      if (currentList == null) {
+        _conferLoading = false;
+        _safeNotify();
+        return false;
+      }
+      final replaceIdx = currentList.indexWhere((m) => m.id == targetId);
+      if (replaceIdx < 0) {
+        _conferLoading = false;
+        _safeNotify();
+        return false;
+      }
+      currentList[replaceIdx] = DirectorConferMessageVm(
+        id: 'dc_${++_directorChatSeq}',
+        role: 'assistant',
+        content: res.reply,
+        proposal: res.proposal,
+      );
+      _lastFailedConferMessage = null;
+      _lastConferFailureWasReroll = false;
+      _conferLoading = false;
+      _safeNotify();
+      return true;
+    } catch (error) {
+      if (_disposed ||
+          directorEpoch != _directorContextEpoch ||
+          token != _conferToken ||
+          !_ownsSession(sid, epoch)) {
+        return false;
+      }
+      _conferLoading = false;
+      _lastConferFailureWasReroll = true;
+      final formatted = formatVelariaError(error);
+      _directorConsultError = '重 roll 导演建议失败：$formatted';
       shell.showNotice(_directorConsultError!);
       _safeNotify();
       return false;
@@ -2673,6 +3805,11 @@ class StageSessionController extends ChangeNotifier {
     _conferToken += 1;
     _conferLoading = false;
     _directorConsultError = null;
+    _lastFailedConferMessage = null;
+    _lastConferFailureWasReroll = false;
+    if (_pendingConferOptimisticMsg?.contextKey == key) {
+      _pendingConferOptimisticMsg = null;
+    }
     _directorChatByContext.remove(key);
     _safeNotify();
   }
@@ -2708,6 +3845,7 @@ class StageSessionController extends ChangeNotifier {
       _directorStateRequestToken += 1;
       _directorState = view;
       _directorStateLoading = false;
+      _directorStateError = null;
       _clearDirectorPreview(notify: false, discardRemote: false);
       if (sourceMessageId != null) {
         final history = _directorChatByContext[contextKey];
@@ -2732,7 +3870,7 @@ class StageSessionController extends ChangeNotifier {
       if (!_disposed &&
           directorEpoch == _directorContextEpoch &&
           _ownsSession(sid, epoch)) {
-        shell.showNotice('更新导演轨道失败：$error');
+        shell.showNotice('更新导演轨道失败：${formatVelariaError(error)}');
       }
       return false;
     } finally {
@@ -2757,15 +3895,17 @@ class StageSessionController extends ChangeNotifier {
     final directorEpoch = _directorContextEpoch;
     final token = ++_instantCueToken;
     final cleanedHint = focusHint?.trim();
-    _directorConsultError = null;
+    final effectiveHint = (cleanedHint == null || cleanedHint.isEmpty)
+        ? null
+        : cleanedHint;
+    _lastInstantCueFocusHint = effectiveHint;
+    _instantCueError = null;
     _rollingInstantCue = true;
     _safeNotify();
     try {
       final cue = await gateway.rollInstantCue(
         sid,
-        focusHint: cleanedHint == null || cleanedHint.isEmpty
-            ? null
-            : cleanedHint,
+        focusHint: effectiveHint,
       );
       if (_disposed ||
           directorEpoch != _directorContextEpoch ||
@@ -2776,6 +3916,7 @@ class StageSessionController extends ChangeNotifier {
         return;
       }
       _instantCue = cue;
+      _instantCueError = null;
       _rollingInstantCue = false;
       _safeNotify();
     } catch (error) {
@@ -2786,14 +3927,17 @@ class StageSessionController extends ChangeNotifier {
         return;
       }
       _rollingInstantCue = false;
-      _directorConsultError = '摇取贴脸变数失败：$error';
-      shell.showNotice(_directorConsultError!);
+      final formatted = formatVelariaError(error);
+      _instantCueError = '摇取贴脸变数失败：$formatted';
+      shell.showNotice(_instantCueError!);
       _safeNotify();
     }
   }
 
+  Future<void> retryRollInstantCue() =>
+      rollInstantCue(focusHint: _lastInstantCueFocusHint);
+
   void dismissInstantCue() {
-    _directorConsultError = null;
     _clearInstantCue(notify: true);
   }
 
@@ -2833,6 +3977,7 @@ class StageSessionController extends ChangeNotifier {
       _directorStateRequestToken += 1;
       _directorState = view;
       _directorStateLoading = false;
+      _directorStateError = null;
       _clearDirectorPreview(notify: false, discardRemote: false);
       if (customCue != null && _instantCue?.id == customCue.id) {
         _instantCue = null;
@@ -2845,7 +3990,7 @@ class StageSessionController extends ChangeNotifier {
       if (!_disposed &&
           directorEpoch == _directorContextEpoch &&
           _ownsSession(sid, epoch)) {
-        shell.showNotice('更新事件弧失败：$error');
+        shell.showNotice('更新事件弧失败：${formatVelariaError(error)}');
       }
       return false;
     } finally {
@@ -2878,9 +4023,19 @@ class StageSessionController extends ChangeNotifier {
       DirectorPreviewSource.queue => '回复未完成，原内容已放回待发队列',
       DirectorPreviewSource.externalAction => '回复未完成，本次发送已撤销',
     };
+    final hasScenarioMutation =
+        prePatch != null || scenarioKvPatch.isNotEmpty || skipReply;
+    final failureOrigin = hasScenarioMutation
+        ? StageTurnFailureOrigin.scenarioAction
+        : (source == DirectorPreviewSource.composer
+              ? StageTurnFailureOrigin.composerSend
+              : StageTurnFailureOrigin.externalSend);
     return _runGeneration(
       taskDetail: '推演下一段剧情与世界变化',
+      action: DirectorPreviewActionKind.sendMessage,
+      failureOrigin: failureOrigin,
       pendingUserMessage: trimmed,
+      retryOutcomeBrief: outcomeBrief,
       skipReply: skipReply,
       hasPreStateMutation: prePatch != null,
       hasScenarioKvPatch: scenarioKvPatch.isNotEmpty,
@@ -2903,14 +4058,21 @@ class StageSessionController extends ChangeNotifier {
   Future<SendMessageOutcome> _executeNextTurn({
     String? directorPreviewId,
     sdk.DirectorBriefPatch? directorBriefOverride,
+    bool retryPendingUser = false,
   }) async {
     return _runGeneration(
-      taskDetail: '自然续演下一轮剧情',
+      taskDetail: retryPendingUser ? '重试回复上一条消息' : '自然续演下一轮剧情',
+      action: DirectorPreviewActionKind.nextTurn,
+      failureOrigin: retryPendingUser
+          ? StageTurnFailureOrigin.retryPendingUser
+          : StageTurnFailureOrigin.nextTurn,
+      retryPendingUser: retryPendingUser,
       invoke: (sid, onStream) => gateway.nextTurn(
         sid,
         onStream: onStream,
         directorPreviewId: directorPreviewId,
         directorBriefOverride: directorBriefOverride,
+        retryPendingUser: retryPendingUser,
       ),
     );
   }
@@ -2923,6 +4085,9 @@ class StageSessionController extends ChangeNotifier {
   }) async {
     return _runGeneration(
       taskDetail: '重新演绎末段剧情',
+      action: DirectorPreviewActionKind.regenerateLast,
+      failureOrigin: StageTurnFailureOrigin.regenerateLast,
+      retryGuidance: guidance,
       isRegenerating: true,
       onAccepted: onAccepted,
       invoke: (sid, onStream) => gateway.regenerateLast(
@@ -2953,6 +4118,35 @@ class StageSessionController extends ChangeNotifier {
       }
       return SendMessageOutcome.cancelledOrStale;
     }
+    if (isAnyBackfillRunning) {
+      shell.showNotice('史官补抽中，请稍后再发送');
+      if (onAccepted != null && !onAccepted.isCompleted) {
+        onAccepted.completeError(StateError('史官补抽中，请稍后再发送'));
+      }
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍候');
+      if (onAccepted != null && !onAccepted.isCompleted) {
+        onAccepted.completeError(StateError('正在切换回复版本，请稍候'));
+      }
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍候');
+      if (onAccepted != null && !onAccepted.isCompleted) {
+        onAccepted.completeError(StateError('正在更新正文，请稍候'));
+      }
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
+      if (onAccepted != null && !onAccepted.isCompleted) {
+        onAccepted.completeError(StateError('回复版本已切换但舞台尚未同步，请稍候'));
+      }
+      return SendMessageOutcome.cancelledOrStale;
+    }
     if (!skipReply &&
         prePatch == null &&
         scenarioKvPatch.isEmpty &&
@@ -2976,7 +4170,8 @@ class StageSessionController extends ChangeNotifier {
         source: previewSource,
       );
       if (onAccepted != null && !onAccepted.isCompleted) {
-        if (_pendingDirectorPreview != null) {
+        if (_pendingDirectorPreview != null &&
+            !_pendingDirectorPreview!.hasError) {
           onAccepted.complete();
         } else {
           onAccepted.completeError(StateError('导演试戏未能就绪，请稍后重试'));
@@ -3000,7 +4195,25 @@ class StageSessionController extends ChangeNotifier {
   Future<SendMessageOutcome> nextTurn({
     String? directorPreviewId,
     sdk.DirectorBriefPatch? directorBriefOverride,
+    bool retryPendingUser = false,
   }) async {
+    if (isAnyBackfillRunning) {
+      shell.showNotice('史官补抽中，请稍后再发送');
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍候');
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍候');
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
+      return SendMessageOutcome.cancelledOrStale;
+    }
     if (directorPreviewId == null && isDirectorPreviewEnabled) {
       if (_activeStage == null ||
           _switchingSession ||
@@ -3008,12 +4221,16 @@ class StageSessionController extends ChangeNotifier {
           isPreviewLoading) {
         return SendMessageOutcome.cancelledOrStale;
       }
-      await requestDirectorPreview(action: DirectorPreviewActionKind.nextTurn);
+      await requestDirectorPreview(
+        action: DirectorPreviewActionKind.nextTurn,
+        retryPendingUser: retryPendingUser,
+      );
       return SendMessageOutcome.previewing;
     }
     return _executeNextTurn(
       directorPreviewId: directorPreviewId,
       directorBriefOverride: directorBriefOverride,
+      retryPendingUser: retryPendingUser,
     );
   }
 
@@ -3023,6 +4240,35 @@ class StageSessionController extends ChangeNotifier {
     String? directorPreviewId,
     sdk.DirectorBriefPatch? directorBriefOverride,
   }) async {
+    if (isAnyBackfillRunning) {
+      shell.showNotice('史官补抽中，请稍后再发送');
+      if (onAccepted != null && !onAccepted.isCompleted) {
+        onAccepted.completeError(StateError('史官补抽中，请稍后再发送'));
+      }
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍候');
+      if (onAccepted != null && !onAccepted.isCompleted) {
+        onAccepted.completeError(StateError('正在切换回复版本，请稍候'));
+      }
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍候');
+      if (onAccepted != null && !onAccepted.isCompleted) {
+        onAccepted.completeError(StateError('正在更新正文，请稍候'));
+      }
+      return SendMessageOutcome.cancelledOrStale;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
+      if (onAccepted != null && !onAccepted.isCompleted) {
+        onAccepted.completeError(StateError('回复版本已切换但舞台尚未同步，请稍候'));
+      }
+      return SendMessageOutcome.cancelledOrStale;
+    }
     if (directorPreviewId == null && isDirectorPreviewEnabled) {
       if (_activeStage == null ||
           _switchingSession ||
@@ -3035,7 +4281,8 @@ class StageSessionController extends ChangeNotifier {
         action: DirectorPreviewActionKind.regenerateLast,
         guidance: guidance,
       );
-      if (_pendingDirectorPreview != null) {
+      if (_pendingDirectorPreview != null &&
+          !_pendingDirectorPreview!.hasError) {
         onAccepted?.complete();
       } else {
         onAccepted?.completeError(StateError('导演试戏未能就绪'));
@@ -3140,47 +4387,120 @@ class StageSessionController extends ChangeNotifier {
   }
 
   Future<bool> editPassage(String passageId, String content) async {
+    final stage = _activeStage;
+    if (_disposed || stage == null || _switchingSession) return false;
+    if (_isGenerating) {
+      shell.showNotice('正在演绎中，暂不能编辑正文');
+      return false;
+    }
+    if (isPreviewLoading) {
+      shell.showNotice('导演正在准备台本，请稍候');
+      return false;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍候');
+      return false;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍候');
+      return false;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
+      return false;
+    }
     _clearDirectorPreview(discardRemote: true);
     _clearInstantCue(notify: false);
     if (_pseudoStreamNodeId != null) {
       _pseudoStreamNodeId = null;
-      _safeNotify();
     }
-    final stage = _activeStage;
-    if (stage == null) return false;
     final sid = stage.session.id;
+    final branchId = stage.activeBranchId;
     final epoch = _sessionEpoch;
     final toggleEpoch = _toggleEpoch;
+    _isMutatingPassage = true;
+    _safeNotify();
     try {
       final next = await gateway.editPassage(sid, passageId, content);
-      if (!_ownsSession(sid, epoch)) return false;
+      if (_disposed ||
+          !_ownsSession(sid, epoch) ||
+          _activeStage?.activeBranchId != branchId) {
+        return false;
+      }
       _applySameSessionSnapshot(
         next,
         toggleEpoch: toggleEpoch,
         preserveBackstage: true,
+        refreshVariants: false,
       );
       _storyEditRevision++;
-      _safeNotify();
+      await _refreshReplyVariants(
+        sid,
+        epoch,
+        branchId: next.activeBranchId,
+        lastPassageId: next.passages.lastOrNull?.id,
+      );
       return true;
     } catch (error) {
       if (!_disposed) shell.showNotice('保存修改失败：$error');
       return false;
+    } finally {
+      if (!_disposed && epoch == _sessionEpoch) {
+        _isMutatingPassage = false;
+        _safeNotify();
+      }
     }
   }
 
   Future<bool> deleteFromPassage(String passageId) async {
+    final stage = _activeStage;
+    if (_disposed || stage == null || _switchingSession) return false;
+    if (_isGenerating) {
+      shell.showNotice('正在演绎中，暂不能删除楼层');
+      return false;
+    }
+    if (isPreviewLoading) {
+      shell.showNotice('导演正在准备台本，请稍候');
+      return false;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍候');
+      return false;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍候');
+      return false;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
+      return false;
+    }
     _clearDirectorPreview(discardRemote: true);
     _clearInstantCue(notify: false);
-    final stage = _activeStage;
-    if (stage == null) return false;
     final sid = stage.session.id;
+    final branchId = stage.activeBranchId;
     final epoch = _sessionEpoch;
     final toggleEpoch = _toggleEpoch;
+    _isMutatingPassage = true;
+    _safeNotify();
     try {
       final next = await gateway.deleteFromPassage(sid, passageId);
-      if (_ownsSession(sid, epoch)) {
-        _applySameSessionSnapshot(next, toggleEpoch: toggleEpoch);
-        _safeNotify();
+      if (!_disposed &&
+          _ownsSession(sid, epoch) &&
+          _activeStage?.activeBranchId == branchId) {
+        _applySameSessionSnapshot(
+          next,
+          toggleEpoch: toggleEpoch,
+          refreshVariants: false,
+        );
+        await _refreshReplyVariants(
+          sid,
+          epoch,
+          branchId: next.activeBranchId,
+          lastPassageId: next.passages.lastOrNull?.id,
+        );
       }
       final listToken = ++_sessionsRequestToken;
       unawaited(
@@ -3203,6 +4523,11 @@ class StageSessionController extends ChangeNotifier {
     } catch (error) {
       if (!_disposed) shell.showNotice('回溯删除失败：$error');
       return false;
+    } finally {
+      if (!_disposed && epoch == _sessionEpoch) {
+        _isMutatingPassage = false;
+        _safeNotify();
+      }
     }
   }
 
@@ -3265,6 +4590,7 @@ class StageSessionController extends ChangeNotifier {
         toggleEpoch: toggleEpoch,
         refreshBackstage: false,
         preserveBackstage: true,
+        refreshVariants: true,
       );
       shell.showNotice('已删除世界线书签');
       _safeNotify();
@@ -4466,17 +5792,78 @@ class StageSessionController extends ChangeNotifier {
     _safeNotify();
   }
 
-  Future<void> backfillChronicle(String nodeId) async {
+  void _refreshAfterBackfill(String sid, int epoch, int snapshotVersion) {
+    if (_disposed ||
+        !_ownsSession(sid, epoch) ||
+        _pendingToggleUpdates > 0 ||
+        snapshotVersion != _stageSnapshotVersion) {
+      return;
+    }
+    if (_policy.enableSilentHistorian) {
+      unawaited(_refreshStarMap(sid));
+    }
+    if (_isGenerating) return;
+    unawaited(
+      gateway
+          .loadSession(sid)
+          .then((fresh) {
+            if (_disposed ||
+                !_ownsSession(sid, epoch) ||
+                _isGenerating ||
+                _pendingToggleUpdates > 0 ||
+                snapshotVersion != _stageSnapshotVersion ||
+                fresh.epistemicStrict != _activeStage!.epistemicStrict) {
+              return;
+            }
+            final cur = _activeStage!;
+            final syncedHead = fresh.resolvedHeadCommitId;
+            final syncedMicro = _microStateWithKvRevision(
+              cur.copyWith(
+                headCommitId: syncedHead,
+                microFrontendState: fresh.microFrontendState,
+              ),
+            );
+            _activeStage = cur.copyWith(
+              session: cur.session.copyWith(
+                clockLabel: fresh.session.clockLabel,
+              ),
+              trackers: fresh.trackers,
+              inventory: fresh.inventory,
+              entities: fresh.entities,
+              claims: fresh.claims,
+              threads: fresh.threads,
+              headCommitId: syncedHead,
+              microFrontendState: syncedMicro,
+            );
+            _cardBridge.updateState(syncedMicro);
+            _safeNotify();
+          })
+          .catchError((_) {}),
+    );
+  }
+
+  Future<({bool ok, String? errorCode, bool cancelled})> _runSingleBackfill(
+    String nodeId, {
+    required bool force,
+    required bool refreshAfter,
+  }) async {
     final stage = _activeStage;
-    if (_disposed || stage == null || _switchingSession) return;
-    if (!_backfillingNodeIds.add(nodeId)) return;
+    if (_disposed || stage == null || _switchingSession) {
+      return (ok: false, errorCode: null, cancelled: true);
+    }
+    if (isNodeEvolving(nodeId)) {
+      return (ok: false, errorCode: 'chronicle.busy', cancelled: false);
+    }
+    _backfillingNodeIds.add(nodeId);
     final sid = stage.session.id;
     final epoch = _sessionEpoch;
     final snapshotVersion = _stageSnapshotVersion;
     _safeNotify();
     try {
-      final meta = await gateway.backfillChronicle(sid, nodeId);
-      if (_disposed || !_ownsSession(sid, epoch)) return;
+      final meta = await gateway.backfillChronicle(sid, nodeId, force: force);
+      if (_disposed || !_ownsSession(sid, epoch)) {
+        return (ok: false, errorCode: null, cancelled: true);
+      }
       _recentBackfillCompleted['$sid|$nodeId'] = DateTime.now();
 
       // 期间若发生正文编辑、切分支、切视角等快照推进，绝不以过期结果覆盖新舞台
@@ -4502,61 +5889,211 @@ class StageSessionController extends ChangeNotifier {
         _activeStage = current.copyWith(passages: nextPassages);
         _safeNotify();
 
-        if (_policy.enableSilentHistorian) {
-          unawaited(_refreshStarMap(sid));
-        }
-        if (!_isGenerating) {
-          unawaited(
-            gateway
-                .loadSession(sid)
-                .then((fresh) {
-                  if (_disposed ||
-                      !_ownsSession(sid, epoch) ||
-                      _isGenerating ||
-                      _pendingToggleUpdates > 0 ||
-                      snapshotVersion != _stageSnapshotVersion ||
-                      fresh.epistemicStrict != _activeStage!.epistemicStrict) {
-                    return;
-                  }
-                  final cur = _activeStage!;
-                  final syncedHead = fresh.resolvedHeadCommitId;
-                  final syncedMicro = _microStateWithKvRevision(
-                    cur.copyWith(
-                      headCommitId: syncedHead,
-                      microFrontendState: fresh.microFrontendState,
-                    ),
-                  );
-                  _activeStage = cur.copyWith(
-                    session: cur.session.copyWith(
-                      clockLabel: fresh.session.clockLabel,
-                    ),
-                    trackers: fresh.trackers,
-                    inventory: fresh.inventory,
-                    entities: fresh.entities,
-                    claims: fresh.claims,
-                    threads: fresh.threads,
-                    headCommitId: syncedHead,
-                    microFrontendState: syncedMicro,
-                  );
-                  _cardBridge.updateState(syncedMicro);
-                  _safeNotify();
-                })
-                .catchError((_) {}),
+        if (refreshAfter) {
+          _refreshAfterBackfill(sid, epoch, snapshotVersion);
+          shell.flashIslandCompletion(
+            kind: VelaIslandKind.memory,
+            message: force ? '已完成重新抽取' : '已完成记忆补抽',
           );
         }
-        shell.flashIslandCompletion(
-          kind: VelaIslandKind.memory,
-          message: '已完成记忆补抽',
-        );
       }
+      return (ok: true, errorCode: null, cancelled: false);
     } catch (error) {
+      final apiErr = extractApiError(error);
+      final errorCode = apiErr?.code;
+      final formatted = formatVelariaError(error);
+      final isCancelled =
+          errorCode == 'job.cancelled' ||
+          errorCode == 'cancelled' ||
+          apiErr?.message.trim().toLowerCase() == 'cancelled' ||
+          formatted.trim().toLowerCase() == 'cancelled';
       if (_ownsSession(sid, epoch)) {
-        shell.showNotice('补抽记忆失败：$error');
+        _recentBackfillCompleted['$sid|$nodeId'] = DateTime.now();
+        if (!isCancelled &&
+            errorCode != 'generation.stale' &&
+            _pendingToggleUpdates == 0 &&
+            snapshotVersion == _stageSnapshotVersion) {
+          final cur = _activeStage!;
+          final nextPassages = cur.passages
+              .map((p) {
+                if (p.id != nodeId) return p;
+                final prevStatus = p.effectiveChronicleStatus;
+                final nextStatus = prevStatus ?? 'failed';
+                final nextEvo = (p.evolution ?? const EvolutionSummaryVm())
+                    .copyWith(
+                      chronicleStatus: nextStatus,
+                      chronicleError: formatted,
+                    );
+                return p.copyWith(
+                  chronicleStatus: nextStatus,
+                  evolution: nextEvo,
+                );
+              })
+              .toList(growable: false);
+          _activeStage = cur.copyWith(passages: nextPassages);
+        }
+        if (refreshAfter && !isCancelled) {
+          shell.showNotice('${force ? '重新抽取' : '补抽记忆'}失败：$formatted');
+        }
       }
+      return (ok: false, errorCode: errorCode, cancelled: isCancelled);
     } finally {
       if (!_disposed && _sessionEpoch == epoch) {
         _backfillingNodeIds.remove(nodeId);
+        _evolvingNodeIds.remove(nodeId);
         _safeNotify();
+      }
+    }
+  }
+
+  Future<bool> backfillChronicle(String nodeId, {bool force = false}) async {
+    final stage = _activeStage;
+    if (_disposed || stage == null || _switchingSession) return false;
+    if (_isGenerating) {
+      shell.showNotice('正文生成中，请稍后补抽');
+      return false;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍后补抽');
+      return false;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍后补抽');
+      return false;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
+      return false;
+    }
+    if (isNodeEvolving(nodeId)) return false;
+    if (isAnyBackfillRunning) {
+      shell.showNotice('已有补抽进行中，请稍候');
+      return false;
+    }
+    final result = await _runSingleBackfill(
+      nodeId,
+      force: force,
+      refreshAfter: true,
+    );
+    return result.ok;
+  }
+
+  Future<void> backfillAllPendingChronicles() async {
+    final stage = _activeStage;
+    if (_disposed || stage == null || _switchingSession) return;
+    if (_isGenerating) {
+      shell.showNotice('正文生成中，请稍后补抽');
+      return;
+    }
+    if (_isSwitchingReplyVariant) {
+      shell.showNotice('正在切换回复版本，请稍后补抽');
+      return;
+    }
+    if (_isMutatingPassage) {
+      shell.showNotice('正在更新正文，请稍后补抽');
+      return;
+    }
+    if (_stageSyncPending) {
+      shell.showNotice('回复版本已切换但舞台尚未同步，正在重新同步，请稍候');
+      unawaited(resyncActiveStage());
+      return;
+    }
+    if (_isBatchBackfilling) return;
+    if (_backfillingNodeIds.isNotEmpty) {
+      shell.showNotice('已有补抽进行中，请稍候');
+      return;
+    }
+    final targets = pendingBackfillPassages
+        .map((p) => p.id)
+        .toList(growable: false);
+    if (targets.isEmpty) return;
+    final sid = stage.session.id;
+    final epoch = _sessionEpoch;
+    final batchSnapshotVersion = _stageSnapshotVersion;
+    _isBatchBackfilling = true;
+    _batchBackfillDone = 0;
+    _batchBackfillTotal = targets.length;
+    _safeNotify();
+    var succeededCount = 0;
+    var processedCount = 0;
+    String? abortReason;
+    try {
+      for (final nodeId in targets) {
+        if (_disposed || !_ownsSession(sid, epoch)) break;
+        if (_isGenerating) {
+          final remaining = targets.length - processedCount;
+          abortReason = '正文生成中，请稍后补抽（剩余 $remaining 层）';
+          break;
+        }
+        final res = await _runSingleBackfill(
+          nodeId,
+          force: false,
+          refreshAfter: false,
+        );
+        if (_disposed || !_ownsSession(sid, epoch)) break;
+        processedCount += 1;
+        if (res.ok) {
+          succeededCount += 1;
+        }
+        _batchBackfillDone = processedCount;
+        _safeNotify();
+        final shouldAbort =
+            res.cancelled ||
+            res.errorCode == 'generation.stale' ||
+            res.errorCode == 'provider.auth' ||
+            res.errorCode == 'provider.quota' ||
+            res.errorCode == 'model.missing';
+        if (shouldAbort) {
+          final remaining = targets.length - processedCount;
+          if (res.cancelled) {
+            abortReason = remaining > 0
+                ? '补抽已取消，剩余 $remaining 层未补抽'
+                : '补抽已取消';
+          } else if (res.errorCode == 'generation.stale') {
+            abortReason = remaining > 0
+                ? '分支状态已变化，已中止剩余 $remaining 层补抽'
+                : '分支状态已变化，补抽已中止';
+          } else if (res.errorCode == 'provider.auth') {
+            abortReason = remaining > 0
+                ? '鉴权失败，已中止剩余 $remaining 层补抽'
+                : '鉴权失败，补抽已中止';
+          } else if (res.errorCode == 'provider.quota') {
+            abortReason = remaining > 0
+                ? '额度不足，已中止剩余 $remaining 层补抽'
+                : '额度不足，补抽已中止';
+          } else if (res.errorCode == 'model.missing') {
+            abortReason = remaining > 0
+                ? '尚未配置可用模型，已中止剩余 $remaining 层补抽'
+                : '尚未配置可用模型，补抽已中止';
+          }
+          break;
+        }
+      }
+    } finally {
+      if (!_disposed && _sessionEpoch == epoch) {
+        _isBatchBackfilling = false;
+        _batchBackfillDone = 0;
+        _batchBackfillTotal = 0;
+        _safeNotify();
+        if (_ownsSession(sid, epoch)) {
+          if (processedCount > 0) {
+            _refreshAfterBackfill(sid, epoch, batchSnapshotVersion);
+          }
+          if (abortReason != null) {
+            shell.showNotice(abortReason);
+          } else if (succeededCount == targets.length) {
+            shell.flashIslandCompletion(
+              kind: VelaIslandKind.memory,
+              message: '已完成全部记忆补抽',
+            );
+          } else if (succeededCount > 0) {
+            final failedCount = targets.length - succeededCount;
+            shell.showNotice('已完成 $succeededCount 层补抽，$failedCount 层失败');
+          } else {
+            shell.showNotice('批量补抽未完成，请检查模型配置后重试');
+          }
+        }
       }
     }
   }
@@ -4596,13 +6133,19 @@ class StageSessionController extends ChangeNotifier {
     _starMapSliceDebounce?.cancel();
     _starMapSliceDebounce = null;
     _backfillingNodeIds.clear();
+    _evolvingNodeIds.clear();
     _recentBackfillCompleted.clear();
+    _isBatchBackfilling = false;
+    _batchBackfillDone = 0;
+    _batchBackfillTotal = 0;
+    _lastTurnFailure = null;
     _pauseTimer?.cancel();
     _audioWindow?.close();
     _stopLock?.cancel();
     _pacer.reset();
     _bgSub?.cancel();
     _kvSub?.cancel();
+    shell.removeListener(_onShellChanged);
     karaokeClock.onCompleted = null;
     karaokeClock.dispose();
     unawaited(_audioPlayer.dispose());
@@ -5964,12 +7507,7 @@ class SettingsController extends ChangeNotifier {
     return _policyWrite = job;
   }
 
-  static String _formatError(Object error) {
-    if (error is FormatException) return error.message;
-    final raw = error.toString().trim();
-    if (raw.startsWith('Exception: ')) return raw.substring(11).trim();
-    return raw;
-  }
+  static String _formatError(Object error) => formatVelariaError(error);
 
   Future<ProviderVm?> duplicateModelProfile(
     String profileId, {

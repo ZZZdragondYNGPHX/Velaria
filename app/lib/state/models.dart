@@ -1,4 +1,6 @@
+import 'dart:async' show TimeoutException;
 import 'dart:convert';
+import 'dart:io' show SocketException;
 
 import 'package:flutter/material.dart';
 import 'package:interactive_client/interactive_client.dart' as sdk;
@@ -81,6 +83,198 @@ typedef QuickActionResultVm = sdk.QuickActionResult;
 typedef QuickPhraseVm = sdk.QuickPhrase;
 
 const maxQuickPhrases = 16;
+
+/// 已收到受理回执，用户楼已经提交；若 [userReverted] 为 true，说明后端已安全撤销孤立用户楼。
+class AcceptedMessageFailure implements Exception {
+  const AcceptedMessageFailure(this.cause, {this.userReverted = false});
+  final Object cause;
+  final bool userReverted;
+  @override
+  String toString() => cause.toString();
+}
+
+/// 剥离包装异常，获取最底层原始错误。
+Object unwrapVelariaError(Object error) {
+  var current = error;
+  while (current is AcceptedMessageFailure) {
+    current = current.cause;
+  }
+  return current;
+}
+
+/// 从任意异常中提取结构化 [sdk.ApiError]（若存在）。
+sdk.ApiError? extractApiError(Object error) {
+  final unwrapped = unwrapVelariaError(error);
+  if (unwrapped is sdk.ApiFailure) return unwrapped.error;
+  if (unwrapped is sdk.ApiError) return unwrapped;
+  return null;
+}
+
+String _formatRetryAfterSuffix(int? retryAfterMs) {
+  if (retryAfterMs == null || retryAfterMs <= 0) return '';
+  final secs = (retryAfterMs / 1000).ceil().clamp(1, 3600);
+  return ' · 约 $secs 秒后重试';
+}
+
+bool _containsCjk(String text) => RegExp(r'[\u4e00-\u9fff]').hasMatch(text);
+
+String _compactSingleLine(String text, {int maxChars = 72}) {
+  final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (normalized.length <= maxChars) return normalized;
+  return '${normalized.substring(0, maxChars)}…';
+}
+
+String _mapEnglishFallback(String raw, {int? httpStatus, int? retryAfterMs}) {
+  final lower = raw.toLowerCase();
+  final statusPart = httpStatus != null ? ' ($httpStatus)' : '';
+  final retryPart = _formatRetryAfterSuffix(retryAfterMs);
+  if (lower.contains('rate limit') ||
+      lower.contains('too many requests') ||
+      httpStatus == 429) {
+    return '请求受限${statusPart.isNotEmpty ? statusPart : ' (429)'}$retryPart';
+  }
+  if (lower.contains('quota') ||
+      lower.contains('insufficient_quota') ||
+      lower.contains('credit') ||
+      lower.contains('balance') ||
+      httpStatus == 402) {
+    return '额度不足$statusPart$retryPart';
+  }
+  if (lower.contains('unauthorized') ||
+      lower.contains('invalid api key') ||
+      lower.contains('authentication') ||
+      httpStatus == 401 ||
+      httpStatus == 403) {
+    return '鉴权失败$statusPart';
+  }
+  if (lower.contains('content_filter') ||
+      lower.contains('content filter') ||
+      lower.contains('safety')) {
+    return '服务商拦截$statusPart';
+  }
+  if (lower.contains('timed out') ||
+      lower.contains('timeout') ||
+      httpStatus == 504) {
+    return '响应超时$statusPart$retryPart';
+  }
+  if (lower.contains('service unavailable') ||
+      lower.contains('bad gateway') ||
+      lower.contains('overloaded') ||
+      (httpStatus != null && httpStatus >= 500)) {
+    return '服务暂不可用$statusPart$retryPart';
+  }
+  if (lower.contains('socket') ||
+      lower.contains('connection refused') ||
+      lower.contains('connection reset') ||
+      lower.contains('network')) {
+    return '网络连接异常$retryPart';
+  }
+  return '';
+}
+
+/// 将结构化 [sdk.ApiError] 统一格式化为简洁中文，保留状态码与重试等待提示。
+String formatApiError(sdk.ApiError error) {
+  final code = error.code.trim();
+  final status = error.httpStatus;
+  final statusPart = status != null ? ' ($status)' : '';
+  final retryPart = _formatRetryAfterSuffix(error.retryAfterMs);
+  final msg = error.message.trim();
+  final lowerMsg = msg.toLowerCase();
+
+  switch (code) {
+    case 'provider.rate_limit':
+      return '请求受限$statusPart$retryPart';
+    case 'provider.quota':
+      return '额度不足$statusPart$retryPart';
+    case 'provider.auth':
+      return '鉴权失败$statusPart';
+    case 'provider.content_filter':
+      return '服务商拦截$statusPart';
+    case 'provider.uncertain':
+      if (status == 504 ||
+          msg.contains('超时') ||
+          msg.contains('没有响应') ||
+          lowerMsg.contains('timeout')) {
+        return '响应超时$statusPart$retryPart';
+      }
+      if (status != null && status >= 500) {
+        return '服务暂不可用 ($status)$retryPart';
+      }
+      if (msg.contains('连接中断') || lowerMsg.contains('connect')) {
+        return '连接中断$statusPart$retryPart';
+      }
+      return '服务暂不可用$statusPart$retryPart';
+    case 'provider.rejected':
+      return '请求被拒绝$statusPart$retryPart';
+    case 'provider.protocol':
+      return '服务返回异常$statusPart';
+    case 'model.missing':
+      return msg.isNotEmpty ? _compactSingleLine(msg) : '尚未配置对话模型';
+    case 'director.preview_stale':
+      return '导演预审已过期';
+    case 'job.cancelled':
+      return '已停止生成';
+  }
+
+  if (msg.isNotEmpty) {
+    if (_containsCjk(msg)) {
+      final compact = _compactSingleLine(msg);
+      final withStatus = (status != null && !compact.contains('$status'))
+          ? '$compact ($status)'
+          : compact;
+      return '$withStatus$retryPart';
+    }
+    final mapped = _mapEnglishFallback(
+      msg,
+      httpStatus: status,
+      retryAfterMs: error.retryAfterMs,
+    );
+    if (mapped.isNotEmpty) return mapped;
+    return '${_compactSingleLine(msg, maxChars: 56)}$statusPart$retryPart';
+  }
+  if (status != null) {
+    return '请求失败 ($status)$retryPart';
+  }
+  return '请求失败$retryPart';
+}
+
+/// 全局统一异常格式化：完整透传结构化 [sdk.ApiError] 信息并输出简洁中文。
+String formatVelariaError(Object error) {
+  final apiError = extractApiError(error);
+  if (apiError != null) {
+    return formatApiError(apiError);
+  }
+  final unwrapped = unwrapVelariaError(error);
+  if (unwrapped is FormatException) {
+    final msg = unwrapped.message.trim();
+    return msg.isEmpty ? '数据格式异常' : _compactSingleLine(msg);
+  }
+  if (unwrapped is TimeoutException) {
+    return '响应超时';
+  }
+  if (unwrapped is SocketException) {
+    return '网络连接异常';
+  }
+  var raw = unwrapped.toString().trim();
+  for (final prefix in const <String>[
+    'Bad state: ',
+    'Exception: ',
+    'StateError: ',
+    'ClientException: ',
+    'FormatException: ',
+  ]) {
+    if (raw.startsWith(prefix)) {
+      raw = raw.substring(prefix.length).trim();
+    }
+  }
+  if (raw.isEmpty) return '请求未能完成';
+  if (_containsCjk(raw)) {
+    return _compactSingleLine(raw);
+  }
+  final mapped = _mapEnglishFallback(raw);
+  if (mapped.isNotEmpty) return mapped;
+  return _compactSingleLine(raw, maxChars: 60);
+}
 
 /// 当前应用版本号（与 `app/pubspec.yaml`、`Cargo.toml` 保持一致）。
 const kVelariaAppVersion = '0.1.0';
@@ -613,20 +807,114 @@ class StyleBlockVm {
   }
 }
 
-/// 枚举和无额外界面状态的数据直接复用 SDK 类型。
-typedef StyleControlsVm = sdk.StyleControls;
+/// 叙事风格控制轴下的单个互斥选项。
+@immutable
+class StyleAxisOptionVm {
+  const StyleAxisOptionVm({
+    required this.id,
+    required this.label,
+    this.content = '',
+    this.anchor = '',
+  });
+
+  final String id;
+  final String label;
+  final String content;
+  final String anchor;
+
+  factory StyleAxisOptionVm.fromSdk(sdk.StyleAxisOption o) => StyleAxisOptionVm(
+    id: o.id,
+    label: o.label,
+    content: o.content,
+    anchor: o.anchor,
+  );
+
+  sdk.StyleAxisOption toSdk() =>
+      sdk.StyleAxisOption(id: id, label: label, content: content, anchor: anchor);
+
+  StyleAxisOptionVm copyWith({
+    String? id,
+    String? label,
+    String? content,
+    String? anchor,
+  }) {
+    return StyleAxisOptionVm(
+      id: id ?? this.id,
+      label: label ?? this.label,
+      content: content ?? this.content,
+      anchor: anchor ?? this.anchor,
+    );
+  }
+}
+
+/// 叙事风格的开放控制轴（单选互斥，支持自由增删改选项与规则）。
+@immutable
+class StyleAxisVm {
+  const StyleAxisVm({
+    required this.id,
+    required this.label,
+    this.selected = '',
+    this.options = const <StyleAxisOptionVm>[],
+  });
+
+  final String id;
+  final String label;
+  final String selected;
+  final List<StyleAxisOptionVm> options;
+
+  StyleAxisOptionVm? get activeOption {
+    if (selected.isEmpty) return null;
+    for (final option in options) {
+      if (option.id == selected) return option;
+    }
+    return null;
+  }
+
+  factory StyleAxisVm.fromSdk(sdk.StyleAxis a) => StyleAxisVm(
+    id: a.id,
+    label: a.label,
+    selected: a.selected,
+    options: [for (final o in a.options) StyleAxisOptionVm.fromSdk(o)],
+  );
+
+  sdk.StyleAxis toSdk() => sdk.StyleAxis(
+    id: id,
+    label: label,
+    selected: selected,
+    options: [for (final o in options) o.toSdk()],
+  );
+
+  StyleAxisVm copyWith({
+    String? id,
+    String? label,
+    String? selected,
+    List<StyleAxisOptionVm>? options,
+  }) {
+    return StyleAxisVm(
+      id: id ?? this.id,
+      label: label ?? this.label,
+      selected: selected ?? this.selected,
+      options: options ?? this.options,
+    );
+  }
+}
+
+/// 无额外界面状态的数据直接复用 SDK 类型。
 typedef StyleComponentVm = sdk.StyleComponent;
 typedef StyleReviewVm = sdk.StyleReviewResult;
 
 @immutable
 class StyleCatalogVm {
-  const StyleCatalogVm(this.components, this.recipes);
+  const StyleCatalogVm(this.axes, this.components, this.recipes);
+  final List<StyleAxisVm> axes;
   final List<StyleComponentVm> components;
   final List<StyleVm> recipes;
 }
 
 @immutable
 class StyleVm {
+  static const int tailAnchorMaxChars = 160;
+
   const StyleVm({
     required this.id,
     required this.name,
@@ -634,7 +922,7 @@ class StyleVm {
     required this.summary,
     required this.instructions,
     this.isDefault = false,
-    this.controls = const StyleControlsVm(),
+    this.axes = const <StyleAxisVm>[],
     this.blocks = const <StyleBlockVm>[],
   });
 
@@ -643,9 +931,9 @@ class StyleVm {
   final String group;
   final String summary;
   final String instructions;
+  final List<StyleAxisVm> axes;
   final List<StyleBlockVm> blocks;
   final bool isDefault;
-  final StyleControlsVm controls;
 
   factory StyleVm.fromSdk(sdk.NarrativeStyle s) => StyleVm(
     id: s.id,
@@ -654,7 +942,7 @@ class StyleVm {
     summary: s.summary,
     instructions: s.instructions,
     isDefault: s.isDefault,
-    controls: s.controls,
+    axes: [for (final a in s.axes) StyleAxisVm.fromSdk(a)],
     blocks: [
       for (final b in s.blocks)
         StyleBlockVm(
@@ -673,7 +961,7 @@ class StyleVm {
     summary: summary,
     instructions: instructions,
     isDefault: isDefault,
-    controls: controls,
+    axes: [for (final a in axes) a.toSdk()],
     blocks: [
       for (final b in blocks)
         sdk.StyleBlock(
@@ -685,33 +973,36 @@ class StyleVm {
     ],
   );
 
+  /// 与后端 `NarrativeStyle::tail_anchor()` 完全一致的尾部短锚点预览。
   String renderTailAnchorPreview() {
-    final parts = [
-      switch (controls.pov) {
-        sdk.NarrativePov.auto => '',
-        sdk.NarrativePov.firstPerson => '第一人称',
-        sdk.NarrativePov.secondPerson => '第二人称',
-        sdk.NarrativePov.thirdPerson => '第三人称',
-      },
-      switch (controls.pace) {
-        sdk.NarrativePace.adaptive => '',
-        sdk.NarrativePace.slow => '慢推进（细写当下互动，同时让场内事务自然前移半步）',
-        sdk.NarrativePace.standard => '标准推进（承接后顺势推进一拍进展）',
-        sdk.NarrativePace.fast => '快推进（推进完整事件段落）',
-      },
-      switch (controls.length) {
-        sdk.NarrativeLength.adaptive => '',
-        sdk.NarrativeLength.concise => '纯正文约350–650字',
-        sdk.NarrativeLength.medium => '纯正文约800–1300字',
-        sdk.NarrativeLength.detailed => '纯正文约1400–2200字',
-      },
-      switch (controls.agency) {
-        sdk.PlayerAgency.strict => '严格保留玩家言行与决定权，不撤销玩家已做行动',
-        sdk.PlayerAgency.lightMirror => '仅可轻承接玩家动作瞬间，不替做新决定',
-        sdk.PlayerAgency.coWrite => '可适度润色扩展玩家描写，重大决定仍交还玩家',
-      },
+    const prefix = '本轮约束：';
+    const sep = ' · ';
+    bool hasEnabled(String id) => blocks.any((b) => b.enabled && b.id == id);
+    final parts = <String>[
+      for (final axis in axes)
+        if ((axis.activeOption?.anchor.trim() ?? '').isNotEmpty)
+          axis.activeOption!.anchor.trim(),
+      if (hasEnabled('anti-slop-prose')) '禁否定对照与紫文',
+      if (hasEnabled('active-handoff')) '道具翻篇，停在具体事件或抉择点，禁景物静物收尾',
     ];
-    return '本轮约束：${parts.where((s) => s.isNotEmpty).join(" · ")}；正文在自然交互点交棒。';
+    if (parts.isEmpty) return '';
+
+    const budget = tailAnchorMaxChars - 1;
+    final prefixLen = prefix.runes.length;
+    final sepLen = sep.runes.length;
+    final firstRunes = parts.first.runes.take(budget - prefixLen).toList();
+    final buf = StringBuffer(prefix)..write(String.fromCharCodes(firstRunes));
+    var remaining = budget - prefixLen - firstRunes.length;
+    for (final part in parts.skip(1)) {
+      final cost = sepLen + part.runes.length;
+      if (cost > remaining) break;
+      buf
+        ..write(sep)
+        ..write(part);
+      remaining -= cost;
+    }
+    buf.write('。');
+    return buf.toString();
   }
 
   /// 与后端 `NarrativeStyle::render()` 完全一致的最终生效指令拼接预览。
@@ -720,6 +1011,12 @@ class StyleVm {
     final base = instructions.trim();
     if (base.isNotEmpty) {
       parts.add(base);
+    }
+    for (final axis in axes) {
+      final body = axis.activeOption?.content.trim() ?? '';
+      if (body.isNotEmpty) {
+        parts.add(body);
+      }
     }
     for (final block in blocks) {
       if (!block.enabled) continue;
@@ -734,7 +1031,7 @@ class StyleVm {
   StyleVm copyWith({
     String? id,
     bool? isDefault,
-    StyleControlsVm? controls,
+    List<StyleAxisVm>? axes,
     String? name,
     String? group,
     String? summary,
@@ -744,7 +1041,7 @@ class StyleVm {
     return StyleVm(
       id: id ?? this.id,
       isDefault: isDefault ?? this.isDefault,
-      controls: controls ?? this.controls,
+      axes: axes ?? this.axes,
       name: name ?? this.name,
       group: group ?? this.group,
       summary: summary ?? this.summary,
@@ -1084,6 +1381,7 @@ class EvolutionSummaryVm {
     this.changeHighlights = const <String>[],
     this.toolTraces = const <String>[],
     this.chronicleStatus,
+    this.chronicleError,
   });
 
   final int worldChangesCount;
@@ -1095,9 +1393,16 @@ class EvolutionSummaryVm {
   /// 史官抽取状态：`pending | done | stale | failed`（null 表示无记录）。
   final String? chronicleStatus;
 
+  /// 最近一次史官抽取失败原因（成功时清空；`done` + 非空表示本次重抽失败但原记录仍保留）。
+  final String? chronicleError;
+
   bool get needsBackfill =>
       chronicleStatus == 'stale' || chronicleStatus == 'failed';
   bool get isBackfillFailed => chronicleStatus == 'failed';
+  bool get hasChronicleError =>
+      chronicleError != null && chronicleError!.trim().isNotEmpty;
+  bool get hasChronicleFailure => isBackfillFailed || hasChronicleError;
+  bool get isChronicleDone => chronicleStatus == 'done';
 
   EvolutionSummaryVm copyWith({
     int? worldChangesCount,
@@ -1107,6 +1412,8 @@ class EvolutionSummaryVm {
     List<String>? toolTraces,
     String? chronicleStatus,
     bool clearChronicleStatus = false,
+    String? chronicleError,
+    bool clearChronicleError = false,
   }) => EvolutionSummaryVm(
     worldChangesCount: worldChangesCount ?? this.worldChangesCount,
     toolCallCount: toolCallCount ?? this.toolCallCount,
@@ -1116,40 +1423,47 @@ class EvolutionSummaryVm {
     chronicleStatus: clearChronicleStatus
         ? null
         : (chronicleStatus ?? this.chronicleStatus),
+    chronicleError: clearChronicleError
+        ? null
+        : (chronicleError ?? this.chronicleError),
   );
 
   EvolutionSummaryVm? visibleFor(
     NarrativePolicyVm policy, {
     bool autoExtractMemory = true,
+    bool isEvolving = false,
   }) {
-    final changes = policy.enableSilentHistorian ? worldChangesCount : 0;
-    final showChronicleBackfill =
-        policy.enableSilentHistorian && autoExtractMemory && needsBackfill;
+    final historianOn = policy.enableSilentHistorian;
+    final changes = historianOn ? worldChangesCount : 0;
+    final showChronicle =
+        historianOn &&
+        (isEvolving || chronicleStatus != null || hasChronicleError);
     if (changes == 0 &&
         toolCallCount == 0 &&
         diceRolls.isEmpty &&
-        !showChronicleBackfill) {
+        !showChronicle) {
       return null;
     }
     return EvolutionSummaryVm(
       worldChangesCount: changes,
-      changeHighlights: policy.enableSilentHistorian
-          ? changeHighlights
-          : const [],
+      changeHighlights: historianOn ? changeHighlights : const [],
       toolCallCount: toolCallCount,
       toolTraces: toolTraces,
       diceRolls: diceRolls,
-      chronicleStatus: showChronicleBackfill ? chronicleStatus : null,
+      chronicleStatus: showChronicle ? chronicleStatus : null,
+      chronicleError: showChronicle ? chronicleError : null,
     );
   }
 
-  PassageEvolutionSummary toPassageEvolutionSummary() =>
+  PassageEvolutionSummary toPassageEvolutionSummary({bool isEvolving = false}) =>
       PassageEvolutionSummary(
         worldChangesCount: worldChangesCount,
         toolCallCount: toolCallCount,
         diceRolls: diceRolls,
         changeHighlights: changeHighlights,
         chronicleStatus: chronicleStatus,
+        chronicleError: chronicleError,
+        isEvolving: isEvolving,
       );
 }
 
@@ -1408,6 +1722,8 @@ class PassageVm {
     this.chronicleStatus,
     this.actionSuggestions = const <ActionSuggestionItem>[],
     this.finishReason,
+    this.modelName,
+    this.isOpening = false,
   });
 
   final String id;
@@ -1431,6 +1747,8 @@ class PassageVm {
   final String? chronicleStatus;
   final List<ActionSuggestionItem> actionSuggestions;
   final FinishReasonKind? finishReason;
+  final String? modelName;
+  final bool isOpening;
 
   bool get isUser => kind == StoryPassageKind.player;
 
@@ -1466,6 +1784,9 @@ class PassageVm {
     List<ActionSuggestionItem>? actionSuggestions,
     FinishReasonKind? finishReason,
     bool clearFinishReason = false,
+    String? modelName,
+    bool clearModelName = false,
+    bool? isOpening,
   }) {
     return PassageVm(
       id: id,
@@ -1493,8 +1814,81 @@ class PassageVm {
       finishReason: clearFinishReason
           ? null
           : (finishReason ?? this.finishReason),
+      modelName: clearModelName ? null : (modelName ?? this.modelName),
+      isOpening: isOpening ?? this.isOpening,
     );
   }
+}
+
+/// 末楼同父兄弟回复候选条目（视图模型）。
+@immutable
+class ReplyVariantVm {
+  const ReplyVariantVm({
+    required this.nodeId,
+    required this.commitId,
+    required this.createdAt,
+    required this.preview,
+    this.modelName,
+    this.finishReason,
+  });
+
+  final String nodeId;
+  final String commitId;
+  final int createdAt;
+  final String preview;
+  final String? modelName;
+  final FinishReasonKind? finishReason;
+
+  factory ReplyVariantVm.fromSdk(sdk.ReplyVariant raw) => ReplyVariantVm(
+    nodeId: raw.nodeId,
+    commitId: raw.commitId,
+    createdAt: raw.createdAt,
+    preview: raw.preview,
+    modelName: raw.modelName,
+    finishReason: switch (raw.finishReason) {
+      sdk.FinishReason.stop => FinishReasonKind.stop,
+      sdk.FinishReason.length => FinishReasonKind.length,
+      sdk.FinishReason.contentFilter => FinishReasonKind.contentFilter,
+      sdk.FinishReason.toolCalls => FinishReasonKind.toolCalls,
+      sdk.FinishReason.cancelled => FinishReasonKind.cancelled,
+      sdk.FinishReason.other => FinishReasonKind.other,
+      null => null,
+    },
+  );
+}
+
+/// 当前会话末楼同父兄弟回复候选列表（视图模型）。
+@immutable
+class ReplyVariantsVm {
+  const ReplyVariantsVm({
+    this.parentCommitId,
+    this.activeNodeId,
+    this.activeIndex = 0,
+    this.variants = const <ReplyVariantVm>[],
+  });
+
+  static const empty = ReplyVariantsVm();
+
+  final String? parentCommitId;
+  final String? activeNodeId;
+  final int activeIndex;
+  final List<ReplyVariantVm> variants;
+
+  int get count => variants.length;
+  bool get hasMultiple => variants.length > 1;
+  int get safeActiveIndex =>
+      variants.isEmpty ? 0 : activeIndex.clamp(0, variants.length - 1);
+  bool get canGoPrev => hasMultiple && safeActiveIndex > 0;
+  bool get canGoNext => hasMultiple && safeActiveIndex < variants.length - 1;
+
+  factory ReplyVariantsVm.fromSdk(sdk.ReplyVariants raw) => ReplyVariantsVm(
+    parentCommitId: raw.parentCommitId,
+    activeNodeId: raw.activeNodeId,
+    activeIndex: raw.activeIndex,
+    variants: raw.variants
+        .map(ReplyVariantVm.fromSdk)
+        .toList(growable: false),
+  );
 }
 
 /// 将后端实体类别键本地化为简洁中文标签（单一真相源）。
@@ -3249,6 +3643,48 @@ enum DirectorPreviewActionKind { sendMessage, nextTurn, regenerateLast }
 /// 导演试戏预审的触发来源，用于区分输入舱草稿、待发队列出队与其他快捷入口。
 enum DirectorPreviewSource { composer, queue, externalAction }
 
+/// 舞台生成失败的触发来源，确保失败轻条按原来源精准重试，绝不串发草稿或将剧本行动退化为普通聊天。
+enum StageTurnFailureOrigin {
+  composerSend,
+  externalSend,
+  retryPendingUser,
+  nextTurn,
+  regenerateLast,
+  scenarioAction,
+}
+
+/// 舞台输入舱最近一次生成失败上下文（供持久失败轻条展示原因与原地重试）。
+@immutable
+class StageTurnFailure {
+  const StageTurnFailure({
+    required this.sessionId,
+    required this.branchId,
+    required this.summary,
+    required this.action,
+    required this.origin,
+    this.apiError,
+    this.content,
+    this.outcomeBrief,
+    this.guidance,
+    this.retryPendingUser = false,
+    this.userReverted = false,
+  });
+
+  final String sessionId;
+  final String branchId;
+  final String summary;
+  final DirectorPreviewActionKind action;
+  final StageTurnFailureOrigin origin;
+  final sdk.ApiError? apiError;
+  final String? content;
+  final String? outcomeBrief;
+  final String? guidance;
+  final bool retryPendingUser;
+  final bool userReverted;
+
+  bool get canRetry => origin != StageTurnFailureOrigin.scenarioAction;
+}
+
 /// 当前舞台暂挂的导演试戏预审上下文。
 @immutable
 class PendingDirectorPreview {
@@ -3261,8 +3697,12 @@ class PendingDirectorPreview {
     this.outcomeBrief,
     this.guidance,
     this.prePatch,
+    this.retryPendingUser = false,
     this.isLoading = false,
     this.result,
+    this.errorMessage,
+    this.lastAvoidSummary,
+    this.previewInvalidated = false,
   });
 
   final String sessionId;
@@ -3273,13 +3713,26 @@ class PendingDirectorPreview {
   final String? outcomeBrief;
   final String? guidance;
   final sdk.CognitivePatch? prePatch;
+  final bool retryPendingUser;
   final bool isLoading;
   final sdk.DirectorPreviewResult? result;
+  final String? errorMessage;
+  final String? lastAvoidSummary;
+
+  /// 上一版 `result` 虽保留在前端，但因后续「换一版」失败服务端已释放对应预审槽位。
+  final bool previewInvalidated;
+
+  bool get hasError => errorMessage != null && errorMessage!.trim().isNotEmpty;
 
   PendingDirectorPreview copyWith({
     bool? isLoading,
     sdk.DirectorPreviewResult? result,
     bool clearResult = false,
+    String? errorMessage,
+    bool clearError = false,
+    String? lastAvoidSummary,
+    bool clearLastAvoidSummary = false,
+    bool? previewInvalidated,
   }) => PendingDirectorPreview(
     sessionId: sessionId,
     branchId: branchId,
@@ -3289,8 +3742,14 @@ class PendingDirectorPreview {
     outcomeBrief: outcomeBrief,
     guidance: guidance,
     prePatch: prePatch,
+    retryPendingUser: retryPendingUser,
     isLoading: isLoading ?? this.isLoading,
     result: clearResult ? null : (result ?? this.result),
+    errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
+    lastAvoidSummary: clearLastAvoidSummary
+        ? null
+        : (lastAvoidSummary ?? this.lastAvoidSummary),
+    previewInvalidated: previewInvalidated ?? this.previewInvalidated,
   );
 }
 
@@ -3445,6 +3904,7 @@ class GatewayBackgroundEvent {
     this.nodeId,
     this.evolution,
     this.errorMessage,
+    this.error,
   });
 
   final sdk.LanSyncSummary? syncSummary;
@@ -3454,6 +3914,7 @@ class GatewayBackgroundEvent {
   final String? nodeId;
   final EvolutionSummaryVm? evolution;
   final String? errorMessage;
+  final sdk.ApiError? error;
 }
 
 /// 生成流式增量回调签名。

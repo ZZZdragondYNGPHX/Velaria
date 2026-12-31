@@ -43,6 +43,10 @@ final class VelaStageL10n {
   String get stopGenerating => '停止生成';
   String get regenerate => '重新生成';
   String get reroll => '重刷';
+  String get rerollHint => '重刷（长按可填指导）';
+  String get rerollWithGuidance => '带指导重刷';
+  String get prevReplyVariant => '上一版回复';
+  String get nextReplyVariant => '下一版回复';
   String get branchWorldline => '分叉';
   String get nextTurn => '续一轮';
   String get edit => '编辑';
@@ -80,8 +84,14 @@ final class VelaStageL10n {
   String get diceAndTools => '行动与掷骰';
   String get chronicleStale => '待补抽';
   String get chronicleFailed => '抽取失败';
+  String get chronicleDone => '已抽取';
+  String get chronicleUnextracted => '未抽取';
+  String get chronicleEvolving => '史官抽取中…';
+  String get chronicleFailedRetry => '史官失败 · 重试';
   String get backfillChronicle => '补抽记忆';
+  String get reextractChronicle => '重新抽取';
   String get backfillingChronicle => '补抽中…';
+  String get backfillAll => '全部补抽';
 
   String evolutionSummary(int changes) => '已记录 $changes 项变化';
 

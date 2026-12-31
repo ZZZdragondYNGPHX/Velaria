@@ -128,6 +128,18 @@ pub(super) fn accepts(c: &Connection, kind: &str, key: &str, version: i64) -> Re
     Ok(true)
 }
 
+fn merge_tombstone(c: &Connection, kind: &str, key: &str, time: i64) -> Result<bool> {
+    Ok(c.execute(
+        "INSERT INTO sync_tombstones VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE
+         SET deleted_at=excluded.deleted_at WHERE deleted_at<excluded.deleted_at",
+        params![kind, key, time],
+    )? != 0)
+}
+
+fn reply_dismissal(scoped: &str) -> Option<(&str, &str)> {
+    scoped.strip_prefix("reply_variant/")?.split_once('/')
+}
+
 fn merge_deletion(c: &Connection, scoped: &str, time: i64) -> Result<bool> {
     let (kind, key) = scoped.split_once('/').ok_or_else(bad)?;
     if kind == "plugin" {
@@ -153,8 +165,8 @@ fn merge_deletion(c: &Connection, scoped: &str, time: i64) -> Result<bool> {
     {
         return Ok(false);
     }
-    if c.execute("INSERT INTO sync_tombstones VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET deleted_at=excluded.deleted_at WHERE deleted_at<excluded.deleted_at",params![kind,key,time])?==0 {
-        return Ok(false)
+    if !merge_tombstone(c, kind, key, time)? {
+        return Ok(false);
     }
     if let Some(resource) = resource {
         if matches!(resource, ResourceKind::LlmProfile) {
@@ -229,8 +241,10 @@ fn visible(c: &Connection, deleted: &HashMap<String, i64>) -> Result<Inventory> 
         assets,
         tombstones: versions(
             c,
-            "SELECT kind||'/'||id,deleted_at FROM sync_tombstones",
-            [],
+            "SELECT kind||'/'||id,deleted_at FROM sync_tombstones
+             WHERE kind<>'reply_variant' OR substr(id,1,instr(id,'/')-1) IN
+               (SELECT id FROM refs WHERE session_id IN (SELECT value FROM json_each(?)))",
+            [&keys],
         )?,
         resources: HashMap::new(),
         plugins: HashMap::new(),
@@ -395,7 +409,13 @@ pub fn export(c: &Connection, peer: Inventory) -> Result<Delta> {
     let tombstones = local
         .tombstones
         .into_iter()
-        .filter(|(key, time)| peer.tombstones.get(key) < Some(time))
+        .filter(|(key, time)| {
+            // A changed ref may become a new branch. Include even dismissals
+            // already known under the original ID, without copying local-only ones.
+            peer.tombstones.get(key) < Some(time)
+                || reply_dismissal(key)
+                    .is_some_and(|(branch, _)| local.refs.get(branch) != peer.refs.get(branch))
+        })
         .collect();
     let mut rows = Vec::new();
     for (table, columns, key) in TABLES {
@@ -568,6 +588,13 @@ fn merge_document(
         .filter(|s| !s.is_empty())
         .ok_or_else(bad)?
         .to_owned();
+    if matches!(doc.kind, ResourceKind::NarrativeStyle)
+        && doc.updated == 0
+        && doc.deleted.is_none()
+        && presets::RETIRED_BUILTIN_STYLE_IDS.contains(&key.as_str())
+    {
+        return Ok(false);
+    }
     let old = c
         .query_row(
             &format!("SELECT updated_at,data FROM {table} WHERE {filter} AND id=?"),
@@ -686,6 +713,7 @@ fn merge_ref(
     mut r: Reference,
     peer: &str,
     conflicts: &mut Vec<String>,
+    remapped: &mut HashMap<String, String>,
 ) -> Result<bool> {
     if r.kind == "bookmark" && !accepts(c, "bookmark", &r.id, r.updated)? {
         return Ok(false);
@@ -696,9 +724,9 @@ fn merge_ref(
         return Err(bad());
     }
     let existing = docs::<Reference>(c, &format!("{REFS} WHERE id=?"), [&r.id])?.pop();
-    let duplicate = |r: &Reference| -> Result<bool> {
-        Ok(c.prepare_cached("SELECT 1 FROM refs WHERE session_id=? AND kind='branch' AND head_commit_id=? AND player_json=?")?
-            .exists(params![r.session,r.head,r.player])?)
+    let duplicate = |r: &Reference| -> Result<Option<String>> {
+        Ok(c.prepare_cached("SELECT id FROM refs WHERE session_id=? AND kind='branch' AND head_commit_id=? AND player_json=?")?
+            .query_row(params![r.session,r.head,r.player], |row| row.get(0)).optional()?)
     };
     if let Some(old) = existing {
         if old.session != r.session || old.kind != r.kind {
@@ -731,10 +759,12 @@ fn merge_ref(
             !discarded(&r, &old)? && !discarded(&old, &r)?
         };
         if player_conflict || diverged {
-            if duplicate(&r)? {
+            if let Some(existing) = duplicate(&r)? {
+                remapped.insert(r.id, existing);
                 return Ok(false);
             }
             r.id = id();
+            remapped.insert(old.id, r.id.clone());
             r.kind = "branch".into();
             let prefix = format!("sync-{peer}-{}", now());
             r.name = prefix.clone();
@@ -763,7 +793,10 @@ fn merge_ref(
                 return Ok(false);
             }
         }
-    } else if r.name.starts_with("sync-") && duplicate(&r)? {
+    } else if r.name.starts_with("sync-")
+        && let Some(existing) = duplicate(&r)?
+    {
+        remapped.insert(r.id, existing);
         return Ok(false);
     }
     c.execute(
@@ -946,8 +979,11 @@ pub fn apply(c: &Connection, delta: Delta, peer: &str) -> Result<Applied> {
     for (key, time, value) in delta.settings {
         result.resources += u32::from(merge_settings(c, &key, time, value)?);
     }
-    for (key, time) in delta.tombstones {
-        if merge_deletion(c, &key, time)? {
+    let mut dismissals = Vec::new();
+    for (key, &time) in &delta.tombstones {
+        if let Some((branch, commit)) = reply_dismissal(key) {
+            dismissals.push((branch, commit, time));
+        } else if merge_deletion(c, key, time)? {
             if key.starts_with("sessions/") {
                 result.sessions += 1;
             } else {
@@ -1023,11 +1059,17 @@ pub fn apply(c: &Connection, delta: Delta, peer: &str) -> Result<Applied> {
             changed.insert(session);
         }
     }
+    let mut remapped = HashMap::new();
     for r in delta.refs {
         let session = r.session.clone();
-        if merge_ref(c, r, peer, &mut result.conflicts)? {
+        if merge_ref(c, r, peer, &mut result.conflicts, &mut remapped)? {
             changed.insert(session);
         }
+    }
+    for (branch, commit, time) in dismissals {
+        let branch = remapped.get(branch).map_or(branch, String::as_str);
+        let key = format!("{branch}/{commit}");
+        result.resources += u32::from(merge_tombstone(c, "reply_variant", &key, time)?);
     }
     for key in &changed {
         let Some(before) = previous.get(key) else {

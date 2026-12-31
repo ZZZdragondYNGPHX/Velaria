@@ -1,5 +1,9 @@
 use super::*;
 
+async fn wait_writer_finished(f: &Fixture, g: &Value) -> Vec<Value> {
+    wait_n(f, g, "director_backstage_updated", 2).await
+}
+
 async fn setup(f: &Fixture, historian: bool) -> Value {
     f.cmd(json!({"type":"put_app_settings","value":{
         "safeMode":false,"enableDirector":true,"enableAgentTools":true,"enableHistorian":historian,
@@ -407,7 +411,11 @@ async fn preview_is_read_only_consumed_once_and_rejects_stale_or_discarded_targe
     let sid = &s["id"];
     let mut replies = checks();
     replies.extend(checks());
-    replies.extend([sse(json!({"content":"抵岸"})), script("散场")]);
+    replies.extend([
+        sse(json!({"content":"抵岸"})),
+        sse(json!({"content":json!({"cues":[]}).to_string()})),
+        script("散场"),
+    ]);
     let (url, log) = server(replies).await;
     for role in ["chat", "director"] {
         profile(&f, &url, role).await;
@@ -442,7 +450,7 @@ async fn preview_is_read_only_consumed_once_and_rejects_stale_or_discarded_targe
     assert_eq!(b["pendingTrackers"], b["brief"]["trackerSummary"]);
     assert_eq!(b["matchedSkills"], json!(["游泳", "海图"]));
     let g = f.cmd(send(&b["previewId"])).await;
-    wait(&f, &g, "finished").await;
+    wait_writer_finished(&f, &g).await;
     assert_eq!(hp(&f, &s).await, 6);
     let history = f.story(&s).await;
     let meta = &history[2]["meta"];
@@ -458,6 +466,7 @@ async fn preview_is_read_only_consumed_once_and_rejects_stale_or_discarded_targe
     let next = f
         .cmd(json!({"type":"preview_director","sessionId":sid}))
         .await;
+    assert_eq!(next["brief"]["dramaticFocus"], "散场");
     f.cmd(json!({"type":"append_message","role":"user","sessionId":sid,"content":"新方向"}))
         .await;
     assert_eq!(
@@ -477,10 +486,146 @@ async fn preview_is_read_only_consumed_once_and_rejects_stale_or_discarded_targe
 }
 
 #[tokio::test]
+async fn preview_and_send_agree_on_retrying_the_last_user_turn() {
+    let f = Fixture::new().await;
+    let s = setup(&f, false).await;
+    let sid = &s["id"];
+    f.cmd(json!({"type":"update_session","sessionId":sid,"directorMode":"stagehand"}))
+        .await;
+    let (url, log) = server(vec![
+        script("应答"),
+        sse(json!({"content":"开船。"})),
+        script("续演"),
+        sse(json!({"content":"到岸。"})),
+    ])
+    .await;
+    for role in ["chat", "director"] {
+        profile(&f, &url, role).await;
+    }
+    f.cmd(json!({"type":"send_message","sessionId":sid,"skipReply":true,"content":"渡河。"}))
+        .await;
+    f.cmd(json!({"type":"commit_cognition","sessionId":sid,"patch":{"advanceMinutes":1}}))
+        .await;
+    for _ in 0..2 {
+        let preview = f
+            .cmd(json!({"type":"preview_director","sessionId":sid,"retryPendingUser":true}))
+            .await;
+        let g = f
+            .cmd(
+                json!({"type":"next_turn","sessionId":sid,"retryPendingUser":true,
+            "directorPreviewId":preview["previewId"]}),
+            )
+            .await;
+        wait(&f, &g, "finished").await;
+    }
+    let requests = log.await.unwrap();
+    assert_eq!(director_input(&requests[0])["input"], "渡河。");
+    assert_eq!(director_input(&requests[0])["guidance"], "");
+    assert!(requests[1].contains("渡河。") && !requests[1].contains("续写指引"));
+    assert!(requests[2].contains("续写指引") && requests[3].contains("续写指引"));
+    assert_eq!(f.story(&s).await.as_array().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn explicit_preview_returns_provider_and_script_errors_then_can_retry() {
+    let f = Fixture::new().await;
+    let s = setup(&f, false).await;
+    let director = http::Http::new().await;
+    profile(&f, &director.url, "director").await;
+    let preview = json!({"type":"preview_director","sessionId":s["id"]});
+    let serve = async {
+        for _ in 0..2 {
+            director
+                .read()
+                .await
+                .reply_status("503 Unavailable", "text/plain", b"busy")
+                .await;
+        }
+        for response in [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{}\"},\"finish_reason\":\"content_filter\"}]}\n\n".into(),
+            sse(json!({"content":"oops"})),
+            script("重抽成功"),
+        ] {
+            director.read().await.reply("text/event-stream", response.as_bytes()).await;
+        }
+    };
+    let run = async {
+        for code in [
+            "provider.uncertain",
+            "provider.content_filter",
+            "json.invalid",
+        ] {
+            let response = f.request("command", preview.clone()).await;
+            assert_eq!(response["error"]["code"], code, "{response}");
+            if code == "provider.uncertain" {
+                assert_eq!(response["error"]["httpStatus"], 503);
+            }
+        }
+        assert_eq!(f.cmd(preview).await["brief"]["dramaticFocus"], "重抽成功");
+    };
+    timeout(Duration::from_secs(8), async { tokio::join!(run, serve) })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn only_explicit_preview_retries_a_transient_director_failure() {
+    let f = Fixture::new().await;
+    let s = setup(&f, false).await;
+    let director = http::Http::new().await;
+    let actor = http::Http::new().await;
+    profile(&f, &actor.url, "chat").await;
+    profile(&f, &director.url, "director").await;
+    let preview = json!({"type":"preview_director","sessionId":s["id"]});
+    let serve = async {
+        director
+            .read()
+            .await
+            .reply_status("503 Unavailable", "text/plain", b"busy")
+            .await;
+        director
+            .read()
+            .await
+            .reply("text/event-stream", script("重试成功").as_bytes())
+            .await;
+    };
+    let (preview, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(f.cmd(preview), serve)
+    })
+    .await
+    .unwrap();
+    assert_eq!(preview["brief"]["dramaticFocus"], "重试成功");
+    let g = f.cmd(json!({"type":"next_turn","sessionId":s["id"]})).await;
+    director
+        .read()
+        .await
+        .reply_status("503 Unavailable", "text/plain", b"busy")
+        .await;
+    tokio::select! {
+        request = actor.read() => request.reply("text/event-stream", sse(json!({"content":"起航。"})).as_bytes()).await,
+        _ = director.read() => panic!("live director retried"),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing actor request"),
+    }
+    wait(&f, &g, "finished").await;
+    assert_eq!(f.story(&s).await[1]["meta"]["director"]["degraded"], true);
+}
+
+#[tokio::test]
 async fn cancel_failure_and_partial_stream_never_settle_director_results() {
-    for end in ["cancel", "failure", "eof"] {
+    for end in ["cancel", "failure", "eof", "filter"] {
         let f = Fixture::new().await;
-        let s = setup(&f, false).await;
+        let s = setup(&f, true).await;
+        let historian = http::Http::new().await;
+        profile(&f, &historian.url, "historian").await;
+        if end == "filter" {
+            wave8_hook(
+                &f,
+                "continue",
+                "after_llm_reply",
+                "e=>({continueTurn:e.attempt===0})",
+            )
+            .await;
+        }
         wave8_hook(
             &f,
             "pending",
@@ -517,6 +662,9 @@ async fn cancel_failure_and_partial_stream_never_settle_director_results() {
                     .reply_status("400 Bad Request", "application/json", b"{}")
                     .await
             }
+            "filter" => {
+                request.reply("text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"未完\"},\"finish_reason\":\"content_filter\"}]}\n\n".as_bytes()).await
+            }
             _ => {
                 request
                     .reply(
@@ -526,16 +674,15 @@ async fn cancel_failure_and_partial_stream_never_settle_director_results() {
                     .await
             }
         }
-        wait(
-            &f,
-            &g,
-            if end == "failure" {
-                "failed"
-            } else {
-                "finished"
-            },
-        )
-        .await;
+        let event = if end == "failure" {
+            "failed"
+        } else {
+            "finished"
+        };
+        tokio::select! {
+            _ = wait(&f, &g, event) => (),
+            _ = actor.read() => panic!("unexpected continuation after {end}"),
+        }
         log.await.unwrap();
         assert_eq!(hp(&f, &s).await, 8);
         assert_eq!(
@@ -546,8 +693,22 @@ async fn cancel_failure_and_partial_stream_never_settle_director_results() {
         let history = f.story(&s).await;
         assert_eq!(
             history.as_array().unwrap().len(),
-            if end == "eof" { 2 } else { 1 }
+            if matches!(end, "eof" | "filter") {
+                2
+            } else {
+                1
+            }
         );
+        if end == "filter" {
+            assert_eq!(history[1]["content"], "未完");
+            assert_eq!(history[1]["meta"]["finishReason"], "content_filter");
+            assert!(history[1]["meta"]["chronicleStatus"].is_null());
+            assert!(
+                timeout(Duration::from_millis(100), historian.read())
+                    .await
+                    .is_err()
+            );
+        }
         assert_eq!(
             f.q(json!({"type":"list_plugin_kv","pluginId":"notes","sessionId":s["id"]}))
                 .await,
@@ -951,6 +1112,7 @@ async fn budget_pruning_records_only_skills_sent_to_the_actor() {
         let f = Fixture::new().await;
         let s = setup(&f, false).await;
         let sid = &s["id"];
+        f.cmd(json!({"type":"update_session","sessionId":sid,"styleOverride":{"instructions":"简洁叙事。"}})).await;
         f.cmd(json!({"type":"put_skill","value":{"id":"sail","name":"扬帆","instructions":"调整帆索".repeat(950),"enabled":true}})).await;
         if drop_brief {
             let notes = (0..8)
@@ -1273,12 +1435,142 @@ async fn imported_director_hooks_share_state_across_transports_and_run_once_on_c
 }
 
 #[tokio::test]
-async fn session_pace_reaches_director_writer_and_instant_cue() {
+async fn preview_tracks_style_overrides_and_renders_the_current_length() {
     let f = Fixture::new().await;
     let s = setup(&f, false).await;
     let sid = &s["id"];
-    let mut style = s["styleOverride"].clone();
-    style["controls"]["pace"] = json!("fast");
+    let mut style = s["scenarioSnapshot"]["style"].clone();
+    let cases = [
+        ("adaptive", "让现场事务与时间真实前移"),
+        ("concise", "利落收束单拍"),
+        ("medium", "按本轮字数充分展开人物交锋"),
+        ("detailed", "按本轮字数纵深展开互动交锋"),
+    ];
+    let (url, log) = server(vec![sse(json!({"content":"船到了。"})); cases.len()]).await;
+    profile(&f, &url, "chat").await;
+    let preview = json!({"type":"preview_director","sessionId":sid});
+    let send =
+        |p: &Value| json!({"type":"next_turn","sessionId":sid,"directorPreviewId":p["previewId"]});
+    style["axes"][1]["selected"] = json!("slow");
+    style["axes"][2]["selected"] = json!("adaptive");
+    f.cmd(json!({"type":"update_session","sessionId":sid,"styleOverride":style}))
+        .await;
+    for (length, _) in cases {
+        let old = f.cmd(preview.clone()).await;
+        // First change only pace, then only length, keeping the same style ID.
+        style["axes"][1]["selected"] = json!("fast");
+        style["axes"][2]["selected"] = json!(length);
+        f.cmd(json!({"type":"update_session","sessionId":sid,"styleOverride":style}))
+            .await;
+        assert_eq!(
+            f.request("command", send(&old)).await["error"]["code"],
+            "director.preview_stale"
+        );
+        let current = f.cmd(preview.clone()).await;
+        let g = f.cmd(send(&current)).await;
+        wait(&f, &g, "finished").await;
+    }
+    for (request, (_, clause)) in log.await.unwrap().iter().zip(cases) {
+        assert!(request.contains("[演绎契约]") && request.contains(clause));
+    }
+}
+
+#[tokio::test]
+async fn loose_skill_matches_only_use_the_current_player_input() {
+    let f = Fixture::new().await;
+    let s = setup(&f, false).await;
+    let sid = &s["id"];
+    f.cmd(json!({"type":"put_skill","value":{"id":"combat","name":"战斗","triggerHint":"冷兵器交锋、秘术对抗","instructions":"战斗判定","enabled":true}})).await;
+    f.cmd(
+        json!({"type":"append_message","sessionId":sid,"role":"narrator","content":"星律秘术师"}),
+    )
+    .await;
+    let (url, log) = server(vec![script("拆信"), script("渡河")]).await;
+    profile(&f, &url, "director").await;
+    let preview = |text: &str| json!({"type":"preview_director","sessionId":sid,"content":text});
+    assert_eq!(f.cmd(preview("查看信封")).await["matchedSkills"], json!([]));
+    assert_eq!(
+        f.cmd(preview("渡河")).await["matchedSkills"],
+        json!(["游泳"])
+    );
+    let requests = log.await.unwrap();
+    let input = director_input(&requests[0]);
+    assert!(input["recent"].to_string().contains("星律秘术师"));
+    assert!(input["skills"].to_string().contains("冷兵器交锋、秘术对抗"));
+}
+
+#[tokio::test]
+async fn recall_excludes_director_wait_and_truncated_auxiliary_usage_is_logged() {
+    let f = Fixture::new().await;
+    let s = setup(&f, true).await;
+    let sid = &s["id"];
+    f.cmd(json!({"type":"update_session","sessionId":sid,"directorMode":"stagehand","autoExtractMemory":true})).await;
+    let http = http::Http::new().await;
+    for role in ["director", "chat", "historian"] {
+        profile(&f, &http.url, role).await;
+    }
+    let truncated = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"reasoning_content":"思考中"},"finish_reason":"length"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":80,"prompt_tokens_details":{"cached_tokens":20},
+            "cache_creation_input_tokens":5,"completion_tokens":100,"completion_tokens_details":{"reasoning_tokens":100}}})
+    );
+    let start = std::time::Instant::now();
+    let g = f.cmd(json!({"type":"next_turn","sessionId":sid})).await;
+    let director = timeout(Duration::from_secs(5), http.read()).await.unwrap();
+    // Ensure the director wait exceeds all preceding work, even on a busy runner.
+    tokio::time::sleep(start.elapsed() + Duration::from_millis(30)).await;
+    director
+        .reply("text/event-stream", truncated.as_bytes())
+        .await;
+    let replies = http.serve(vec![
+        (
+            "text/event-stream",
+            sse(json!({"content":"船到了。"})).into_bytes(),
+        ),
+        ("text/event-stream", truncated.into_bytes()),
+    ]);
+    let events = wait(&f, &g, "evolution_failed").await;
+    assert_eq!(
+        events.last().unwrap()["error"]["code"],
+        "generation.incomplete"
+    );
+    replies.await.unwrap();
+    let logs = f
+        .q(json!({"type":"list_dev_logs","traceId":g["generationId"],"category":"cognition"}))
+        .await;
+    let row = |prefix: &str| {
+        logs.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["summary"].as_str().unwrap().starts_with(prefix))
+            .unwrap()
+    };
+    for role in ["导演", "史官"] {
+        let entry = row(&format!("{role} TokenUsage"));
+        assert_eq!(
+            entry["summary"],
+            format!(
+                "{role} TokenUsage model=test input=80 cached=20 cache_write=5 output=100 thinking=100 命中率=25.0% finish=length"
+            )
+        );
+        assert!(entry["details"].is_null());
+    }
+    assert!(
+        row("召回候选")["durationMs"].as_u64().unwrap()
+            < row("导演 TokenUsage")["durationMs"].as_u64().unwrap(),
+        "{logs}"
+    );
+}
+
+#[tokio::test]
+async fn session_pace_and_length_reach_director_writer_and_instant_cue() {
+    let f = Fixture::new().await;
+    let s = setup(&f, false).await;
+    let sid = &s["id"];
+    let mut style = s["scenarioSnapshot"]["style"].clone();
+    style["axes"][1]["selected"] = json!("fast");
+    style["axes"][2]["selected"] = json!("detailed");
     f.cmd(json!({"type":"update_session","sessionId":sid,"styleOverride":style,"directorMode":"director"})).await;
     let cue = json!({"title":"渡船","opening":"船靠岸了。","core":"船夫招手。","estimatedTurns":1});
     let (url, log) = server(vec![
@@ -1294,11 +1586,30 @@ async fn session_pace_reaches_director_writer_and_instant_cue() {
     f.cmd(json!({"type":"roll_instant_cue","sessionId":sid}))
         .await;
     let g = f.cmd(json!({"type":"next_turn","sessionId":sid})).await;
-    wait(&f, &g, "director_backstage_updated").await;
+    wait_writer_finished(&f, &g).await;
     let requests = log.await.unwrap();
     for i in [0, 1, 3] {
-        assert_eq!(director_input(&requests[i])["pace"], "fast");
+        let input = director_input(&requests[i]);
+        assert_eq!(input["pace"], "fast");
+        assert_eq!(input["length"], "detailed");
     }
+    assert!(requests[2].contains("按本轮字数纵深展开互动交锋"));
+    let logs = f
+        .q(json!({"type":"list_dev_logs","category":"cognition","search":"TokenUsage"}))
+        .await;
+    let logs = logs.as_array().unwrap();
+    assert_eq!(logs.len(), 3);
+    for (row, role) in logs.iter().zip(["编剧", "导演", "编剧"]) {
+        assert!(
+            row["summary"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{role} TokenUsage model=test "))
+        );
+        assert!(row["summary"].as_str().unwrap().ends_with("finish=stop"));
+    }
+    assert_eq!(logs[0]["traceId"], g["generationId"]);
+    assert_eq!(logs[1]["traceId"], g["generationId"]);
     assert!(
         director_input(&requests[1])["schedule"]["policy"]
             .as_str()

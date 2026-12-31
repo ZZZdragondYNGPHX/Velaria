@@ -333,42 +333,38 @@ impl ChatProvider {
         };
         // Keep untrusted request IDs out of public errors when a proxy can echo custom headers.
         let log_secret = p.extra_headers.is_empty().then_some(http.secret.as_str());
-        let mut retried = !retry_transport;
+        let mut can_retry = retry_transport;
         let mut first_deadline;
-        let mut response = loop {
+        let response = loop {
             first_deadline = Instant::now() + FIRST;
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(cancelled()),
-                _ = tokio::time::sleep_until(first_deadline) => return Err(timeout_error(true, &self.log)),
-                result = send() => result,
+                _ = tokio::time::sleep_until(first_deadline) => Err(timeout_error(true, &self.log)),
+                result = send() => result.map_err(|e| {
+                    can_retry &= e.is_connect() || e.is_timeout();
+                    transport_error(e, Some(&self.log))
+                }),
             };
-            if retried {
-                break result.map_err(|e| transport_error(e, Some(&self.log), ""))?;
-            }
-            match result {
-                Ok(mut response) if matches!(response.status().as_u16(), 502..=504) => {
-                    tokio::select! {
+            let wait = match result {
+                Ok(mut response) => {
+                    let checked = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => return Err(cancelled()),
-                        _ = check_http(&mut response, log_secret, Some(&self.log), "，600ms 后重试一次") => {}
-                    }
+                        r = check_http(&mut response, log_secret, Some(&self.log), can_retry) => r,
+                    };
+                    let Err(error) = checked else { break response };
+                    short_retry_ms(&error).filter(|_| can_retry).ok_or(error)?
                 }
-                Err(e) if e.is_connect() || e.is_timeout() => {
-                    transport_error(e, Some(&self.log), "，600ms 后重试一次");
-                }
-                other => break other.map_err(|e| transport_error(e, Some(&self.log), ""))?,
-            }
-            retried = true;
+                Err(error) if !can_retry => return Err(error),
+                Err(_) => 600,
+            };
+            can_retry = false;
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(cancelled()),
-                _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(wait)) => {}
             }
-        };
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(cancelled()),
-            r = check_http(&mut response, log_secret, Some(&self.log), "") => r?,
         };
         let json_body = p.stream_mode == StreamMode::PseudoStream
             || kind != Ollama
@@ -682,7 +678,7 @@ impl Remote {
                     if self.grace.is_some() { return self.finish(true); }
                     return Err(timeout_error(first, &self.log));
                 },
-                r = self.response.chunk() => r.map_err(|e| transport_error(e, Some(&self.log), ""))?,
+                r = self.response.chunk() => r.map_err(|e| transport_error(e, Some(&self.log)))?,
             };
             match chunk {
                 Some(bytes) if self.json_body => {

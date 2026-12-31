@@ -363,22 +363,25 @@ class ScenarioEditor extends StatelessWidget {
         f.nested('style').text('name', '风格名称'),
         f.nested('style').text('summary', '一句话摘要'),
         f.nested('style').text('instructions', '基础指令', lines: 3),
-        StyleAxes(
-          style.controls,
-          (v) => f.nested('style').edit('controls', v.toJson()),
+        StyleAxesManager(
+          axes: style.axes,
+          onChanged: (next) => f
+              .nested('style')
+              .edit('axes', [for (final a in next) a.toSdk().toJson()]),
         ),
         StyleAssembleButton(
           library: draft.lib,
           style: style,
-          onAdd: (items) => f
-              .nested('style')
-              .edit(
-                'blocks',
-                style
-                    .copyWith(blocks: [...style.blocks, ...items])
-                    .toSdk()
-                    .toJson()['blocks'],
-              ),
+          onAdd: (picked) => draft.edit(
+            'style',
+            style
+                .copyWith(
+                  axes: [...style.axes, ...picked.axes],
+                  blocks: [...style.blocks, ...picked.blocks],
+                )
+                .toSdk()
+                .toJson(),
+          ),
         ),
         f
             .nested('style')

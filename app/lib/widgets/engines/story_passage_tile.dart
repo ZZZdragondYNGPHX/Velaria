@@ -46,6 +46,8 @@ class PassageEvolutionSummary {
     this.diceRolls = const <DiceRollRecord>[],
     this.changeHighlights = const <String>[],
     this.chronicleStatus,
+    this.chronicleError,
+    this.isEvolving = false,
   });
 
   final int worldChangesCount;
@@ -53,56 +55,117 @@ class PassageEvolutionSummary {
   final List<DiceRollRecord> diceRolls;
   final List<String> changeHighlights;
 
-  /// 史官抽取状态：`pending | done | stale | failed`（仅在需要补抽时显露）。
+  /// 史官抽取状态：`pending | done | stale | failed`。
   final String? chronicleStatus;
+
+  /// 最近一次史官失败原因（`done` + 非空表示本次重抽失败、原记录保留）。
+  final String? chronicleError;
+
+  /// 当前是否正在进行史官抽取/补抽。
+  final bool isEvolving;
 
   bool get needsBackfill =>
       chronicleStatus == 'stale' || chronicleStatus == 'failed';
   bool get isBackfillFailed => chronicleStatus == 'failed';
+  bool get hasChronicleError =>
+      chronicleError != null && chronicleError!.trim().isNotEmpty;
+  bool get hasChronicleFailure => isBackfillFailed || hasChronicleError;
 
   bool get hasActivity =>
       worldChangesCount > 0 ||
       toolCallCount > 0 ||
       diceRolls.isNotEmpty ||
-      needsBackfill;
+      isEvolving ||
+      chronicleStatus != null ||
+      hasChronicleError;
 }
 
 /// 段落侧边静默演化微标：
-/// - 无变化时彻底隐身；
-/// - 有世界/轨道/伏笔/掷骰变化时亮起一粒极轻淡茶金星盘微点；
-/// - 待补抽或抽取失败时显示温和提醒微点，点击唤起详情回调，绝不弹框打断阅读。
+/// - 无变化且无史官状态时彻底隐身；
+/// - 抽取中呈柔和脉冲态；
+/// - 有世界/轨道/伏笔/掷骰变化或已抽取时亮起极轻微点；
+/// - 失败/存在 `chronicleError` 时在微标旁显示极轻可点胶囊「史官失败 · 重试」。
 class EvolutionMicroGlyph extends StatefulWidget {
   const EvolutionMicroGlyph({
     super.key,
     required this.summary,
     this.passageId,
     this.onTap,
+    this.onRetryChronicle,
   });
 
   final PassageEvolutionSummary summary;
   final String? passageId;
   final VoidCallback? onTap;
+  final VoidCallback? onRetryChronicle;
 
   @override
   State<EvolutionMicroGlyph> createState() => _EvolutionMicroGlyphState();
 }
 
-class _EvolutionMicroGlyphState extends State<EvolutionMicroGlyph> {
+class _EvolutionMicroGlyphState extends State<EvolutionMicroGlyph>
+    with SingleTickerProviderStateMixin {
   bool _hovered = false;
+  AnimationController? _pulseController;
+
+  void _syncPulseAnimation() {
+    final shouldPulse =
+        widget.summary.isEvolving && !velaReduceMotion(context);
+    if (shouldPulse) {
+      _pulseController ??= AnimationController(
+        vsync: this,
+        duration: const Duration(milliseconds: 1100),
+      );
+      if (!_pulseController!.isAnimating) {
+        _pulseController!.repeat(reverse: true);
+      }
+    } else {
+      _pulseController?.stop();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncPulseAnimation();
+  }
+
+  @override
+  void didUpdateWidget(covariant EvolutionMicroGlyph oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.summary.isEvolving != widget.summary.isEvolving) {
+      _syncPulseAnimation();
+    }
+  }
+
+  @override
+  void dispose() {
+    _pulseController?.dispose();
+    super.dispose();
+  }
 
   String get _tooltipText {
+    if (widget.summary.isEvolving) {
+      return VelaL10n.stage.chronicleEvolving;
+    }
     final parts = <String>[];
-    if (widget.summary.needsBackfill) {
+    if (widget.summary.hasChronicleFailure) {
+      final err = widget.summary.chronicleError?.trim();
       parts.add(
-        widget.summary.isBackfillFailed
-            ? VelaL10n.stage.chronicleFailed
-            : VelaL10n.stage.chronicleStale,
+        err != null && err.isNotEmpty
+            ? '${VelaL10n.stage.chronicleFailed}：$err'
+            : VelaL10n.stage.chronicleFailed,
       );
+    } else if (widget.summary.needsBackfill) {
+      parts.add(VelaL10n.stage.chronicleStale);
     }
     if (widget.summary.worldChangesCount > 0) {
       parts.add(
         VelaL10n.stage.evolutionSummary(widget.summary.worldChangesCount),
       );
+    } else if (widget.summary.chronicleStatus == 'done' &&
+        !widget.summary.hasChronicleFailure) {
+      parts.add(VelaL10n.stage.chronicleDone);
     }
     if (widget.summary.diceRolls.isNotEmpty) {
       parts.add(
@@ -121,24 +184,111 @@ class _EvolutionMicroGlyphState extends State<EvolutionMicroGlyph> {
     }
 
     final theme = VelaTheme.of(context);
-    final isBackfill = widget.summary.needsBackfill;
-    final isFailed = widget.summary.isBackfillFailed;
-    final coreColor = isBackfill
-        ? (isFailed ? theme.terracotta : theme.loop)
-        : theme.teaGold;
-    final haloAlpha = isBackfill
-        ? (_hovered ? 0.30 : 0.18)
-        : (_hovered ? 0.28 : 0.16);
-    final ringAlpha = isBackfill
-        ? (_hovered ? 0.68 : 0.46)
-        : (_hovered ? 0.58 : 0.34);
+    final isEvolving = widget.summary.isEvolving;
+    final hasFailure = widget.summary.hasChronicleFailure;
+    final isBackfill = !isEvolving && (widget.summary.needsBackfill || hasFailure);
+    final isStaleOnly = isBackfill && !hasFailure;
+    final isQuietDone =
+        !isEvolving &&
+        !isBackfill &&
+        widget.summary.worldChangesCount == 0 &&
+        widget.summary.toolCallCount == 0 &&
+        widget.summary.diceRolls.isEmpty;
 
-    return Tooltip(
+    final coreColor = isEvolving
+        ? theme.teaGold
+        : isBackfill
+        ? (hasFailure ? theme.terracotta : theme.loop)
+        : theme.teaGold;
+
+    Widget buildDot(double pulse) {
+      final haloAlpha = isEvolving
+          ? (0.14 + pulse * 0.24)
+          : isBackfill
+          ? (_hovered ? 0.30 : 0.18)
+          : isQuietDone
+          ? (_hovered ? 0.22 : 0.10)
+          : (_hovered ? 0.28 : 0.16);
+      final ringAlpha = isEvolving
+          ? (0.38 + pulse * 0.44)
+          : isBackfill
+          ? (_hovered ? 0.68 : 0.46)
+          : isQuietDone
+          ? (_hovered ? 0.48 : 0.26)
+          : (_hovered ? 0.58 : 0.34);
+      final size = isEvolving
+          ? (13.0 + pulse * 3.0)
+          : (_hovered ? 16.0 : 14.0);
+      final dotKey = isEvolving
+          ? const Key('vela_evolution_evolving_dot')
+          : isBackfill
+          ? const Key('vela_evolution_backfill_dot')
+          : const Key('vela_evolution_gold_dot');
+
+      return SizedBox(
+        width: 24,
+        height: 24,
+        child: Center(
+          child: AnimatedContainer(
+            key: dotKey,
+            duration: velaDuration(context, VelaMotion.microMs),
+            curve: VelaMotion.curve,
+            width: size,
+            height: size,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: coreColor.withValues(alpha: haloAlpha),
+              border: Border.all(
+                color: coreColor.withValues(alpha: ringAlpha),
+                width: isStaleOnly || isEvolving ? 1.15 : 0.9,
+              ),
+            ),
+            child: Center(
+              child: Container(
+                width: isStaleOnly ? 4.5 : 5.5,
+                height: isStaleOnly ? 4.5 : 5.5,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: isStaleOnly
+                      ? Colors.transparent
+                      : coreColor.withValues(
+                          alpha: isEvolving
+                              ? (0.65 + pulse * 0.35)
+                              : isQuietDone
+                              ? (_hovered ? 0.85 : 0.55)
+                              : (_hovered ? 1.0 : 0.88),
+                        ),
+                  border: isStaleOnly
+                      ? Border.all(
+                          color: coreColor.withValues(
+                            alpha: _hovered ? 1.0 : 0.92,
+                          ),
+                          width: 1.2,
+                        )
+                      : null,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final dotCore = isEvolving && _pulseController != null
+        ? AnimatedBuilder(
+            animation: _pulseController!,
+            builder: (_, _) => buildDot(_pulseController!.value),
+          )
+        : buildDot(isEvolving ? 0.5 : 0.0);
+
+    final glyphTap = Tooltip(
       message: _tooltipText,
       child: Semantics(
         button: true,
-        label: isBackfill
-            ? (isFailed
+        label: isEvolving
+            ? VelaL10n.stage.chronicleEvolving
+            : isBackfill
+            ? (hasFailure
                   ? VelaL10n.stage.chronicleFailed
                   : VelaL10n.stage.chronicleStale)
             : widget.summary.worldChangesCount > 0
@@ -156,46 +306,60 @@ class _EvolutionMicroGlyphState extends State<EvolutionMicroGlyph> {
             ),
             behavior: HitTestBehavior.opaque,
             onTap: widget.onTap,
-            child: SizedBox(
-              width: 24,
-              height: 24,
-              child: Center(
-                child: AnimatedContainer(
-                  key: isBackfill
-                      ? const Key('vela_evolution_backfill_dot')
-                      : const Key('vela_evolution_gold_dot'),
-                  duration: velaDuration(context, VelaMotion.microMs),
-                  curve: VelaMotion.curve,
-                  width: _hovered ? 16 : 14,
-                  height: _hovered ? 16 : 14,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: coreColor.withValues(alpha: haloAlpha),
-                    border: Border.all(
-                      color: coreColor.withValues(alpha: ringAlpha),
-                      width: isBackfill && !isFailed ? 1.15 : 0.9,
-                    ),
+            child: dotCore,
+          ),
+        ),
+      ),
+    );
+
+    final showRetryPill =
+        hasFailure && !isEvolving && widget.onRetryChronicle != null;
+    if (!showRetryPill) return glyphTap;
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        glyphTap,
+        const SizedBox(width: 4),
+        Tooltip(
+          message: widget.summary.chronicleError?.trim().isNotEmpty == true
+              ? widget.summary.chronicleError!.trim()
+              : VelaL10n.stage.chronicleFailed,
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              key: Key(
+                widget.passageId != null
+                    ? 'vela_chronicle_retry_pill_${widget.passageId}'
+                    : 'vela_chronicle_retry_pill',
+              ),
+              behavior: HitTestBehavior.opaque,
+              onTap: widget.onRetryChronicle,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: theme.terracottaSoft.withValues(
+                    alpha: theme.isDark ? 0.45 : 0.72,
                   ),
-                  child: Center(
-                    child: Container(
-                      width: isBackfill && !isFailed ? 4.5 : 5.5,
-                      height: isBackfill && !isFailed ? 4.5 : 5.5,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: isBackfill && !isFailed
-                            ? Colors.transparent
-                            : coreColor.withValues(
-                                alpha: _hovered ? 1.0 : 0.88,
-                              ),
-                        border: isBackfill && !isFailed
-                            ? Border.all(
-                                color: coreColor.withValues(
-                                  alpha: _hovered ? 1.0 : 0.92,
-                                ),
-                                width: 1.2,
-                              )
-                            : null,
-                      ),
+                  borderRadius: VelaRadius.pillAll,
+                  border: Border.all(
+                    color: theme.terracotta.withValues(
+                      alpha: theme.isDark ? 0.48 : 0.34,
+                    ),
+                    width: 0.8,
+                  ),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  child: Text(
+                    VelaL10n.stage.chronicleFailedRetry,
+                    style: VelaTypography.ui(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w500,
+                      height: 1.25,
+                      color: theme.terracotta,
                     ),
                   ),
                 ),
@@ -203,7 +367,7 @@ class _EvolutionMicroGlyphState extends State<EvolutionMicroGlyph> {
             ),
           ),
         ),
-      ),
+      ],
     );
   }
 }
@@ -616,16 +780,26 @@ class StoryPassageTile extends StatefulWidget {
     this.onIllustrationToggleFavorite,
     this.evolution,
     this.onEvolutionTap,
+    this.onRetryChronicle,
     this.directorBrief,
     this.finishReason,
     this.onContinueTurn,
+    this.onQuickReroll,
     this.onCopy,
     this.onSpeak,
     this.onIllustrate,
     this.onReroll,
+    this.onRerollWithGuidance,
     this.rerollDisabled = false,
+    this.replyVariantIndex,
+    this.replyVariantCount = 0,
+    this.replyVariantDisabled = false,
+    this.replyVariantSwitching = false,
+    this.onPrevReplyVariant,
+    this.onNextReplyVariant,
     this.onBranch,
     this.onEdit,
+    this.editDisabled = false,
     this.onDelete,
     this.deleteDisabled = false,
     this.actionsExpanded,
@@ -678,18 +852,28 @@ class StoryPassageTile extends StatefulWidget {
 
   final PassageEvolutionSummary? evolution;
   final VoidCallback? onEvolutionTap;
+  final VoidCallback? onRetryChronicle;
   final sdk.DirectorBrief? directorBrief;
 
   final FinishReasonKind? finishReason;
   final VoidCallback? onContinueTurn;
+  final VoidCallback? onQuickReroll;
 
   final VoidCallback? onCopy;
   final VoidCallback? onSpeak;
   final VoidCallback? onIllustrate;
   final VoidCallback? onReroll;
+  final VoidCallback? onRerollWithGuidance;
   final bool rerollDisabled;
+  final int? replyVariantIndex;
+  final int replyVariantCount;
+  final bool replyVariantDisabled;
+  final bool replyVariantSwitching;
+  final VoidCallback? onPrevReplyVariant;
+  final VoidCallback? onNextReplyVariant;
   final VoidCallback? onBranch;
   final VoidCallback? onEdit;
+  final bool editDisabled;
   final VoidCallback? onDelete;
   final bool deleteDisabled;
   final bool? actionsExpanded;
@@ -707,11 +891,20 @@ class _StoryPassageTileState extends State<StoryPassageTile> {
   String? _localHighlightedAnchorId;
   Timer? _pulseTimer;
 
+  bool get _canShowReroll =>
+      widget.isLastPassage && !widget.isUser && widget.onReroll != null;
+
+  bool get _showReplyVariantSwitcher =>
+      widget.isLastPassage &&
+      !widget.isUser &&
+      widget.replyVariantCount > 1 &&
+      widget.replyVariantIndex != null;
+
   bool get _hasAnyAction =>
       widget.onCopy != null ||
       widget.onSpeak != null ||
       widget.onIllustrate != null ||
-      (widget.isLastPassage && widget.onReroll != null) ||
+      _canShowReroll ||
       widget.onBranch != null ||
       widget.onEdit != null ||
       widget.onDelete != null;
@@ -1021,13 +1214,34 @@ class _StoryPassageTileState extends State<StoryPassageTile> {
             compact: isNarrow,
             onTap: widget.onIllustrate!,
           );
-    final rerollBtn = (widget.isLastPassage && widget.onReroll != null)
+    final rerollBtn = _canShowReroll
         ? _PassageActionButton(
             key: Key('vela_action_reroll_${widget.id}'),
             icon: Icons.refresh_rounded,
             label: VelaL10n.stage.reroll,
+            tooltip: widget.onRerollWithGuidance != null
+                ? VelaL10n.stage.rerollHint
+                : VelaL10n.stage.reroll,
             compact: isNarrow,
             onTap: widget.rerollDisabled ? null : widget.onReroll,
+            onLongPress:
+                widget.rerollDisabled || widget.onRerollWithGuidance == null
+                ? null
+                : () {
+                    VelaHaptics.selection();
+                    widget.onRerollWithGuidance!();
+                  },
+          )
+        : null;
+    final rerollGuidedBtn =
+        (_canShowReroll && widget.onRerollWithGuidance != null)
+        ? _PassageIconActionButton(
+            key: Key('vela_action_reroll_guided_${widget.id}'),
+            icon: Icons.tune_rounded,
+            tooltip: VelaL10n.stage.rerollWithGuidance,
+            semanticsLabel: VelaL10n.stage.rerollWithGuidance,
+            compact: isNarrow,
+            onTap: widget.rerollDisabled ? null : widget.onRerollWithGuidance,
           )
         : null;
     final branchBtn = widget.onBranch == null
@@ -1046,7 +1260,7 @@ class _StoryPassageTileState extends State<StoryPassageTile> {
             icon: Icons.edit_outlined,
             label: VelaL10n.stage.edit,
             compact: isNarrow,
-            onTap: widget.onEdit!,
+            onTap: widget.editDisabled ? null : widget.onEdit,
           );
     final deleteBtn = widget.onDelete == null
         ? null
@@ -1066,7 +1280,6 @@ class _StoryPassageTileState extends State<StoryPassageTile> {
             editBtn,
             deleteBtn,
             branchBtn,
-            rerollBtn,
             speakBtn,
             illustrateBtn,
           ]
@@ -1075,11 +1288,108 @@ class _StoryPassageTileState extends State<StoryPassageTile> {
             speakBtn,
             illustrateBtn,
             rerollBtn,
+            rerollGuidedBtn,
             branchBtn,
             editBtn,
             deleteBtn,
           ];
     return ordered.whereType<Widget>().toList(growable: false);
+  }
+
+  Widget _buildReplyVariantBar(
+    BuildContext context,
+    VelaTheme theme, {
+    required bool isNarrow,
+  }) {
+    if (!_showReplyVariantSwitcher) {
+      return const SizedBox.shrink();
+    }
+    final count = widget.replyVariantCount;
+    final index = widget.replyVariantIndex!.clamp(0, count - 1);
+    final disabled =
+        widget.replyVariantDisabled || widget.replyVariantSwitching;
+    final canPrev = !disabled && index > 0 && widget.onPrevReplyVariant != null;
+    final canNext =
+        !disabled && index < count - 1 && widget.onNextReplyVariant != null;
+    final leftIndent =
+        (!isNarrow && widget.kind == StoryPassageKind.dialogue) ? 52.0 : 0.0;
+
+    return Padding(
+      padding: EdgeInsets.only(top: 6, left: leftIndent),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {},
+          child: DecoratedBox(
+            key: const Key('vela_reply_variant_switcher'),
+            decoration: BoxDecoration(
+              color: theme.surfaceAlt.withValues(
+                alpha: theme.isDark ? 0.62 : 0.78,
+              ),
+              borderRadius: VelaRadius.pillAll,
+              border: Border.all(
+                color: widget.replyVariantSwitching
+                    ? theme.teaGoldBorder
+                    : theme.border,
+                width: 0.9,
+              ),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 1),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  _ReplyVariantStepButton(
+                    key: const Key('vela_reply_variant_prev'),
+                    icon: Icons.chevron_left_rounded,
+                    tooltip: VelaL10n.stage.prevReplyVariant,
+                    semanticsLabel: VelaL10n.stage.prevReplyVariant,
+                    onTap: canPrev ? widget.onPrevReplyVariant : null,
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 5),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        if (widget.replyVariantSwitching) ...<Widget>[
+                          SizedBox(
+                            key: const Key('vela_reply_variant_loading'),
+                            width: 10,
+                            height: 10,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 1.5,
+                              color: theme.teaGold,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                        ],
+                        Text(
+                          VelaL10n.gallery.compactCounter(index + 1, count),
+                          key: const Key('vela_reply_variant_counter'),
+                          style: VelaTypography.tabular(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: disabled ? theme.inkFaint : theme.inkSoft,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  _ReplyVariantStepButton(
+                    key: const Key('vela_reply_variant_next'),
+                    icon: Icons.chevron_right_rounded,
+                    tooltip: VelaL10n.stage.nextReplyVariant,
+                    semanticsLabel: VelaL10n.stage.nextReplyVariant,
+                    onTap: canNext ? widget.onNextReplyVariant : null,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   bool get _hasAbnormalFinishReason => switch (widget.finishReason) {
@@ -1134,6 +1444,15 @@ class _StoryPassageTileState extends State<StoryPassageTile> {
         reason == FinishReasonKind.length &&
         widget.isLastPassage &&
         widget.onContinueTurn != null;
+    final rerollAction = widget.onQuickReroll ?? widget.onReroll;
+    final showReroll =
+        (reason == FinishReasonKind.cancelled ||
+            reason == FinishReasonKind.contentFilter ||
+            reason == FinishReasonKind.other) &&
+        widget.isLastPassage &&
+        !widget.isUser &&
+        rerollAction != null &&
+        !widget.rerollDisabled;
 
     return <Widget>[
       DecoratedBox(
@@ -1167,6 +1486,27 @@ class _StoryPassageTileState extends State<StoryPassageTile> {
               padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
               child: Text(
                 VelaL10n.stage.nextTurn,
+                style: VelaTypography.ui(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  height: 1.25,
+                  color: theme.teaGold,
+                ),
+              ),
+            ),
+          ),
+        ),
+      if (showReroll)
+        MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            key: Key('vela_finish_reroll_${widget.id}'),
+            behavior: HitTestBehavior.opaque,
+            onTap: rerollAction,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+              child: Text(
+                VelaL10n.stage.reroll,
                 style: VelaTypography.ui(
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
@@ -1218,6 +1558,7 @@ class _StoryPassageTileState extends State<StoryPassageTile> {
                       summary: widget.evolution!,
                       passageId: widget.id,
                       onTap: widget.onEvolutionTap,
+                      onRetryChronicle: widget.onRetryChronicle,
                     ),
                   ),
               ],
@@ -1301,6 +1642,7 @@ class _StoryPassageTileState extends State<StoryPassageTile> {
                       summary: widget.evolution!,
                       passageId: widget.id,
                       onTap: widget.onEvolutionTap,
+                      onRetryChronicle: widget.onRetryChronicle,
                     ),
                   ),
               ],
@@ -1482,6 +1824,7 @@ class _StoryPassageTileState extends State<StoryPassageTile> {
                         summary: widget.evolution!,
                         passageId: widget.id,
                         onTap: widget.onEvolutionTap,
+                        onRetryChronicle: widget.onRetryChronicle,
                       ),
                     ...finishChips,
                     if (name.isNotEmpty)
@@ -1581,6 +1924,8 @@ class _StoryPassageTileState extends State<StoryPassageTile> {
                 key: ValueKey((widget.id, card.pluginId, card.id)),
                 card: card,
               ),
+            if (_showReplyVariantSwitcher)
+              _buildReplyVariantBar(context, theme, isNarrow: isNarrow),
             _buildActionBar(context, theme, isNarrow: isNarrow),
           ],
         );
@@ -1599,6 +1944,7 @@ class _StoryPassageTileState extends State<StoryPassageTile> {
                         summary: widget.evolution!,
                         passageId: widget.id,
                         onTap: widget.onEvolutionTap,
+                        onRetryChronicle: widget.onRetryChronicle,
                       ),
                     ),
                   ],
@@ -1641,6 +1987,8 @@ class _PassageActionButton extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
+    this.onLongPress,
+    this.tooltip,
     this.highlighted = false,
     this.danger = false,
     this.compact = false,
@@ -1649,6 +1997,8 @@ class _PassageActionButton extends StatelessWidget {
   final IconData icon;
   final String label;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+  final String? tooltip;
   final bool highlighted;
   final bool danger;
   final bool compact;
@@ -1662,11 +2012,12 @@ class _PassageActionButton extends StatelessWidget {
         : (highlighted ? theme.teaGold : theme.inkSoft);
     final fg = enabled ? baseFg : baseFg.withValues(alpha: 0.4);
 
-    return Material(
+    final button = Material(
       type: MaterialType.transparency,
       child: InkWell(
         borderRadius: VelaRadius.pillAll,
         onTap: onTap,
+        onLongPress: onLongPress,
         child: Padding(
           padding: EdgeInsets.symmetric(
             horizontal: compact ? 6.5 : 8,
@@ -1687,6 +2038,99 @@ class _PassageActionButton extends StatelessWidget {
                 ),
               ),
             ],
+          ),
+        ),
+      ),
+    );
+    if (tooltip == null) return button;
+    return Tooltip(message: tooltip!, child: button);
+  }
+}
+
+class _PassageIconActionButton extends StatelessWidget {
+  const _PassageIconActionButton({
+    super.key,
+    required this.icon,
+    required this.tooltip,
+    required this.semanticsLabel,
+    required this.onTap,
+    this.compact = false,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final String semanticsLabel;
+  final VoidCallback? onTap;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = VelaTheme.of(context);
+    final enabled = onTap != null;
+    final fg = enabled ? theme.inkSoft : theme.inkSoft.withValues(alpha: 0.4);
+
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: semanticsLabel,
+      child: Tooltip(
+        message: tooltip,
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            borderRadius: VelaRadius.pillAll,
+            onTap: onTap,
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 4.5 : 5.5,
+                vertical: 5,
+              ),
+              child: Icon(icon, size: 13.5, color: fg),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ReplyVariantStepButton extends StatelessWidget {
+  const _ReplyVariantStepButton({
+    super.key,
+    required this.icon,
+    required this.tooltip,
+    required this.semanticsLabel,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final String semanticsLabel;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = VelaTheme.of(context);
+    final enabled = onTap != null;
+    final fg = enabled
+        ? theme.inkSoft
+        : theme.inkFaint.withValues(alpha: 0.35);
+
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: semanticsLabel,
+      child: Tooltip(
+        message: tooltip,
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            borderRadius: VelaRadius.pillAll,
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.all(4),
+              child: Icon(icon, size: 15, color: fg),
+            ),
           ),
         ),
       ),

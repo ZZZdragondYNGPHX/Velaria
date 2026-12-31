@@ -94,14 +94,40 @@ pub(super) fn normalize_defaults(c: &Connection, kind: ResourceKind) -> Result<(
 }
 
 pub fn normalize_style(style: &mut api::NarrativeStyle) -> Result<()> {
-    let mut ids = std::collections::HashSet::new();
+    use std::collections::HashSet;
+
+    fn unique(key: &mut String, ids: &mut HashSet<String>) {
+        while key.trim().is_empty() || !ids.insert(key.clone()) {
+            *key = id();
+        }
+    }
+
+    let mut axes = HashSet::new();
+    for axis in &mut style.axes {
+        if axis.label.trim().is_empty() {
+            return Err(invalid("请填写控制轴名称。"));
+        }
+        if axis.options.is_empty() {
+            return Err(invalid("控制轴至少需要一个选项。"));
+        }
+        unique(&mut axis.id, &mut axes);
+        let mut options = HashSet::new();
+        for option in &mut axis.options {
+            if option.label.trim().is_empty() {
+                return Err(invalid("请填写控制轴选项名称。"));
+            }
+            unique(&mut option.id, &mut options);
+        }
+        if !options.contains(&axis.selected) {
+            axis.selected.clone_from(&axis.options[0].id);
+        }
+    }
+    let mut ids = HashSet::new();
     for block in &mut style.blocks {
         if block.title.trim().is_empty() {
             return Err(invalid("请填写叙事风格块标题。"));
         }
-        while block.id.trim().is_empty() || !ids.insert(block.id.clone()) {
-            block.id = id();
-        }
+        unique(&mut block.id, &mut ids);
     }
     Ok(())
 }
@@ -403,7 +429,7 @@ pub fn seed(c: &Connection) -> Result<()> {
         [],
     )? == 0
     {
-        return Ok(());
+        return presets::sync_builtin_styles(c);
     }
     presets::seed(c)?;
     let sample = backup::import_pack(
@@ -418,7 +444,6 @@ pub fn seed(c: &Connection) -> Result<()> {
     c.execute("UPDATE scenarios SET id='builtin-sample',data=json_set(data,'$.id','builtin-sample'),updated_at=0 WHERE id=?", [sample.id])?;
     c.execute_batch(
         "UPDATE providers SET updated_at=0;
-                     UPDATE narrative_styles SET updated_at=0;
                      UPDATE app_settings SET updated_at=0 WHERE key='media';
                      DELETE FROM change_logs;",
     )?;

@@ -58,6 +58,7 @@ class _Phase2DirectorGateway extends DemoVelariaGateway {
       return sdk.DirectorStateView(
         backstage: view.backstage,
         backstageRunning: view.backstageRunning,
+        backstageError: view.backstageError,
         clockThreads: customClocks,
       );
     }

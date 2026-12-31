@@ -23,6 +23,48 @@ async fn transfer(client: &Fixture, server: &Fixture, direction: &str) -> Value 
 }
 
 #[tokio::test]
+async fn retired_builtin_style_syncs_only_after_user_edit() {
+    let sender = Fixture::new().await;
+    let receiver = Fixture::new().await;
+    let source = Connection::open(sender.dir.join("stage.sqlite")).unwrap();
+    let dest = Connection::open(receiver.dir.join("stage.sqlite")).unwrap();
+    let id = "builtin-cinematic-drama";
+    source
+        .execute(
+            "INSERT INTO narrative_styles(id,data,updated_at) VALUES(?1,json_object('id',?1,'name','旧版'),0)",
+            [id],
+        )
+        .unwrap();
+
+    let first = transfer(&receiver, &sender, "pull").await;
+    assert_eq!(first["updatedResources"], 0);
+    for sql in [
+        "SELECT 1 FROM narrative_styles WHERE id=?",
+        "SELECT 1 FROM change_logs WHERE resource_id=?",
+        "SELECT 1 FROM sync_tombstones WHERE id=?",
+    ] {
+        assert!(!dest.prepare(sql).unwrap().exists([id]).unwrap(), "{sql}");
+    }
+
+    sender
+        .cmd(json!({"type":"put_narrative_style","value":{"id":id,"name":"我的改写"}}))
+        .await;
+    let second = transfer(&receiver, &sender, "pull").await;
+    assert_eq!(second["updatedResources"], 1);
+    let name = dest
+        .query_row(
+            "SELECT data->>'name' FROM narrative_styles WHERE id=? AND updated_at>0 AND deleted_at IS NULL",
+            [id],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    assert_eq!(name, "我的改写");
+    let logs = receiver.q(json!({"type":"list_change_logs"})).await;
+    assert_eq!(logs[0]["resourceId"], id);
+    assert_eq!(logs[0]["source"], "sync");
+}
+
+#[tokio::test]
 async fn unchanged_recall_settings_keep_sync_timestamp() {
     let f = Fixture::new().await;
     let put = json!({"type":"put_recall_settings","value":{"enableEmbedding":true}});

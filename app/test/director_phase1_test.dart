@@ -39,6 +39,7 @@ class _DirectorTestGateway extends DemoVelariaGateway {
     String? guidance,
     String? profileId,
     bool regenerate = false,
+    bool retryPendingUser = false,
     String? avoidSummary,
   }) async {
     previewCallCount += 1;
@@ -56,6 +57,7 @@ class _DirectorTestGateway extends DemoVelariaGateway {
       guidance: guidance,
       profileId: profileId,
       regenerate: regenerate,
+      retryPendingUser: retryPendingUser,
       avoidSummary: avoidSummary,
     );
     if (!forceDegradedBrief) return res;

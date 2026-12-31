@@ -209,11 +209,14 @@ void main() {
     'style catalog, session snapshot, portable copy and AI drafts',
     () async {
       final catalog = await client.getStyleCatalog();
-      expect(catalog.components, hasLength(15));
-      expect(catalog.recipes, hasLength(5));
-      expect(await client.listNarrativeStyles(), hasLength(5));
+      expect(catalog.components, hasLength(14));
+      expect(catalog.components.where((c) => c.recommended), hasLength(6));
+      expect(catalog.axes, hasLength(7));
+      expect(catalog.recipes, hasLength(1));
+      expect(await client.listNarrativeStyles(), hasLength(1));
       final base = catalog.recipes.singleWhere((recipe) => recipe.isDefault);
       expect(base.id, 'builtin-grounded-narrative');
+      expect(base.toJson()['axes'], catalog.toJson()['axes']);
       final session = await client.createSession(
         inlineScenario: const Scenario(openings: ['门开了。']),
       );
@@ -222,18 +225,31 @@ void main() {
         styleId: base.id,
         styleOverride: const NarrativeStyle(
           summary: '局部风格',
-          controls: StyleControls(
-            agency: PlayerAgency.coWrite,
-            pov: NarrativePov.thirdPerson,
-            pace: NarrativePace.slow,
-            length: NarrativeLength.medium,
-          ),
+          axes: [
+            StyleAxis(
+              id: 'agency',
+              label: '抢话',
+              selected: 'autowrite',
+              options: [
+                StyleAxisOption(id: 'guard', label: '防抢话'),
+                StyleAxisOption(
+                  id: 'autowrite',
+                  label: '抢话',
+                  content: '允许共写 {{user}}',
+                  anchor: '允许共写',
+                ),
+              ],
+            ),
+          ],
           blocks: [StyleBlock(title: '短句', content: '短句优先', enabled: true)],
         ),
       );
       expect(local.styleOverride!.blocks.single.id, isNotEmpty);
       expect((await client.session(session.id)).styleOverride!.summary, '局部风格');
-      expect(local.styleOverride!.controls.agency, PlayerAgency.coWrite);
+      final axis = local.styleOverride!.axes.single;
+      expect(axis.selected, 'autowrite');
+      expect(axis.options.last.anchor, '允许共写');
+      expect(axis.options.last.content, '允许共写 {{user}}');
       final refreshed = await client.updateSession(
         session.id,
         styleId: base.id,
@@ -251,6 +267,7 @@ void main() {
       expect(copy.id, isNot(base.id));
       expect(copy.isDefault, isFalse);
       expect(copy.summary, base.summary);
+      expect(copy.toJson()['axes'], base.toJson()['axes']);
 
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
@@ -267,6 +284,7 @@ void main() {
           'choices': [
             {
               'delta': {'content': jsonEncode(reply)},
+              'finish_reason': 'stop',
             },
           ],
         });
@@ -299,7 +317,8 @@ void main() {
       expect(draft.name, '自选名称');
       expect(draft.id, isEmpty);
       expect(draft.blocks.single.id, isNotEmpty);
-      expect(await client.listNarrativeStyles(), hasLength(6));
+      expect(draft.toJson()['axes'], catalog.toJson()['axes']);
+      expect(await client.listNarrativeStyles(), hasLength(2));
     },
   );
 
@@ -1254,6 +1273,7 @@ void main() {
         'choices': [
           {
             'delta': {'content': jsonEncode(payload)},
+            'finish_reason': 'stop',
           },
         ],
       });

@@ -462,35 +462,10 @@ fn sampling(body: &mut Value, p: &LlmProfile, model: &str, responses: bool) {
     if kind == Gemini {
         let name = model.trim_start_matches("models/").to_ascii_lowercase();
         use api::ReasoningEffort as Effort;
+        let gemini25 = name.contains("gemini-2.5");
         let gemini3 = name.contains("gemini-3");
-        if p.reasoning_effort == Some(Effort::None) {
-            sampling["thinkingConfig"] = if gemini3 {
-                json!({"thinkingLevel":"minimal","includeThoughts":false})
-            } else {
-                json!({"thinkingBudget":0,"includeThoughts":false})
-            };
-        } else if gemini3 {
-            let level = p.reasoning_effort.or_else(|| {
-                p.thinking_budget.map(|b| match b {
-                    0..=1024 => Effort::Low,
-                    1025..=8192 => Effort::Medium,
-                    _ => Effort::High,
-                })
-            });
-            if let Some(level) = level {
-                let level = match level {
-                    Effort::Xhigh => Effort::High,
-                    Effort::Medium if name.contains("gemini-3-pro") => Effort::High,
-                    other => other,
-                };
-                sampling["thinkingConfig"] = json!({"thinkingLevel":level,"includeThoughts":true});
-            }
-        } else {
-            // Gemini 2.5 uses token budgets. An explicit budget takes precedence.
+        if gemini25 {
             let budget = p.thinking_budget.or_else(|| {
-                if !name.contains("gemini-2.5") {
-                    return None;
-                }
                 p.reasoning_effort.map(|effort| match effort {
                     Effort::None => 0,
                     Effort::Low => 1024,
@@ -500,13 +475,29 @@ fn sampling(body: &mut Value, p: &LlmProfile, model: &str, responses: bool) {
                 })
             });
             if let Some(b) = budget {
-                let b = if name.contains("gemini-2.5-pro") {
+                let b = if p.reasoning_effort == Some(Effort::None) {
+                    0
+                } else if name.contains("gemini-2.5-pro") {
                     b.max(128)
                 } else {
                     b
                 };
                 sampling["thinkingConfig"] = json!({"thinkingBudget":b,"includeThoughts":b>0});
             }
+        } else if let Some(effort) = p.reasoning_effort {
+            sampling["thinkingConfig"] = match effort {
+                Effort::None => json!({"thinkingLevel":"minimal","includeThoughts":false}),
+                _ => {
+                    let level = match effort {
+                        Effort::Xhigh if gemini3 => Effort::High,
+                        Effort::Medium if name.contains("gemini-3-pro") => Effort::High,
+                        other => other,
+                    };
+                    json!({"thinkingLevel":level,"includeThoughts":true})
+                }
+            };
+        } else if let Some(b) = p.thinking_budget {
+            sampling["thinkingConfig"] = json!({"thinkingBudget":b,"includeThoughts":b>0});
         }
     }
     if kind == OpenAiCompat {

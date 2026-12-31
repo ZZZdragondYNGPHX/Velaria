@@ -8,6 +8,7 @@ pub(crate) struct PreviewRequest {
     pub guidance: Option<String>,
     pub profile_id: Option<String>,
     pub regenerate: bool,
+    pub retry_pending_user: bool,
     pub avoid_summary: Option<String>,
 }
 
@@ -26,6 +27,8 @@ struct Target {
     player_name: String,
     player_override_mode: PlayerOverrideMode,
     style_id: Option<String>,
+    pace: NarrativePace,
+    length: NarrativeLength,
     tools: bool,
     safe_mode: bool,
     hooks: Vec<script_host::HookVersion>,
@@ -41,6 +44,7 @@ impl Target {
     ) -> storage::Result<(Self, Vec<script_host::Hook>)> {
         let head = story::before_plans(c, &story::head(c, s)?)?;
         let app: AppSettings = providers::settings(c, "app")?;
+        let (pace, length) = pace_and_length(s);
         let mut hooks = Vec::new();
         if !app.safe_mode {
             for event in [HookEvent::BeforeDirector, HookEvent::AfterDirector] {
@@ -68,6 +72,8 @@ impl Target {
                 player_name: s.player_name.clone(),
                 player_override_mode: s.player_override_mode,
                 style_id: s.style_id.clone(),
+                pace,
+                length,
                 tools: app.agent_tools_enabled(s),
             },
             hooks,
@@ -113,6 +119,7 @@ pub(crate) struct RecentDelete {
 }
 #[derive(Default)]
 pub(crate) struct State {
+    pub(crate) backstage_errors: Mutex<HashMap<String, (String, String)>>,
     pending_previews: Mutex<HashMap<String, PendingDirectorPreview>>,
     regen_streaks: Mutex<HashMap<(String, i64), RegenStreak>>,
     recent_deletes: Mutex<HashMap<String, RecentDelete>>,
@@ -147,6 +154,7 @@ impl State {
     }
     pub fn reset(&self, sid: &str, deleted: Option<RecentDelete>) {
         self.discard(sid, None);
+        self.backstage_errors.lock().unwrap().remove(sid);
         self.regen_streaks
             .lock()
             .unwrap()
@@ -158,6 +166,7 @@ impl State {
         }
     }
     pub fn clear(&self) {
+        self.backstage_errors.lock().unwrap().clear();
         self.pending_previews.lock().unwrap().clear();
         self.regen_streaks.lock().unwrap().clear();
         self.recent_deletes.lock().unwrap().clear();
@@ -350,6 +359,7 @@ impl Engine {
             guidance,
             profile_id,
             regenerate,
+            retry_pending_user,
             avoid_summary,
         } = request;
         let task = self.task().await;
@@ -389,32 +399,30 @@ impl Engine {
         } else if content.is_some() {
             ReplyKind::Send
         } else {
-            ReplyKind::NextTurn
+            ReplyKind::next(retry_pending_user)
         };
         let sid = session_id.clone();
         let state = self.director.clone();
         let work = async {
-            let guidance = chat::direction(kind, guidance);
             let (s, mut plan, target, hooks, profile) = task
                 .db
                 .read(move |c| {
                     let mut s = story::get(c, &sid)?;
+                    let head = story::head(c, &s)?;
+                    let kind = kind.resolve(c, &head)?;
+                    let guidance = chat::direction(kind, guidance);
                     let (target, hooks) = Target::read(c, &s, kind, content.as_deref(), &guidance)?;
                     let profile = providers::pick_optional(c, "llm", profile_id.as_deref())?
                         .unwrap_or_default();
-                    let parent = if regenerate {
-                        target.parent.clone()
-                    } else {
-                        story::head(c, &s)?
-                    };
+                    let parent = if regenerate { &target.parent } else { &head };
                     let mut plan = memory::prepare(
                         c,
                         &s,
                         &profile,
                         projection::actor_view(&s),
                         String::new(),
-                        &parent,
-                        story::PromptInput::None,
+                        parent,
+                        kind.prompt_input(None),
                     )?;
                     if plan.director.is_none() {
                         return Err(Error::new("director.disabled", "请先开启片场导演。").into());
@@ -527,6 +535,7 @@ mod tests {
                 guidance: None,
                 profile_id: None,
                 regenerate: false,
+                retry_pending_user: false,
                 avoid_summary: None,
             })
         };

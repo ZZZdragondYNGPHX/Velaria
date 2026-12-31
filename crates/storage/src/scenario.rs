@@ -424,6 +424,13 @@ pub fn health(c: &Connection, s: &Scenario) -> Result<Vec<ScenarioHealthIssue>> 
     }
     if let Some(style) = &s.style {
         check("style.instructions", &style.instructions);
+        for (i, axis) in style.axes.iter().enumerate() {
+            for (j, option) in axis.options.iter().enumerate() {
+                let path = format!("style.axes[{i}].options[{j}]");
+                check(&format!("{path}.content"), &option.content);
+                check(&format!("{path}.anchor"), &option.anchor);
+            }
+        }
         for (i, b) in style.blocks.iter().enumerate() {
             check(&format!("style.blocks[{i}].content"), &b.content);
         }

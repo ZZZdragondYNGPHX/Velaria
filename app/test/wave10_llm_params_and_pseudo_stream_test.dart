@@ -23,12 +23,14 @@ class _LongReplyGateway extends DemoVelariaGateway {
     String sessionId, {
     String? directorPreviewId,
     DirectorBriefPatch? directorBriefOverride,
+    bool retryPendingUser = false,
     StageStreamCallback? onStream,
   }) async {
     final stage = await super.nextTurn(
       sessionId,
       directorPreviewId: directorPreviewId,
       directorBriefOverride: directorBriefOverride,
+      retryPendingUser: retryPendingUser,
       onStream: onStream,
     );
     return editPassage(sessionId, stage.passages.last.id, cluster * 240);

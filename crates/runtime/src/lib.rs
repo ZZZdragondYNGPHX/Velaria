@@ -332,6 +332,14 @@ impl Engine {
                 event_cursor: self.bus.cursor(),
             }));
         }
+        if let Story { session_id, page } = query {
+            let mut nodes = self
+                .db
+                .read(move |c| story::page(c, &session_id, page))
+                .await?;
+            self.correct_pending(&mut nodes);
+            return Ok(json!(nodes));
+        }
         if let DirectorState { session_id } = query {
             return self.director_state(session_id, None).await;
         }
@@ -373,6 +381,7 @@ impl Engine {
                     }
                     DiagnosticsSnapshot
                     | RemoteMediaCacheStats
+                    | Story { .. }
                     | DirectorState { .. }
                     | GetLanSyncStatus
                     | DiscoverLanSyncPeers { .. }
@@ -485,7 +494,9 @@ impl Engine {
                     }
                     ListSessions { page } => json!(story::list(c, page)?),
                     GetSession { session_id } => json!(story::get(c, &session_id)?),
-                    Story { session_id, page } => json!(story::page(c, &session_id, page)?),
+                    ListReplyVariants { session_id } => {
+                        json!(story::reply_variants(c, &story::get(c, &session_id)?)?)
+                    }
                     Refs {
                         session_id,
                         kind,
@@ -499,6 +510,17 @@ impl Engine {
             })
             .await
     }
+    fn correct_pending(&self, nodes: &mut [StoryNode]) {
+        let jobs = self.jobs.lock().unwrap();
+        for node in nodes {
+            if node.meta.chronicle_status.as_deref() == Some("pending")
+                && !jobs.contains_key(&format!("chronicle:{}", node.id))
+            {
+                node.meta.chronicle_status = Some("stale".into());
+            }
+        }
+    }
+
     pub async fn command(&self, command: Command) -> Result<Value> {
         use Command::*;
         let block_remote_media = matches!(&command, PutAppSettings { value } if value.safe_mode);
@@ -662,7 +684,8 @@ impl Engine {
             BackfillChronicle {
                 session_id,
                 node_id,
-            } => self.backfill_chronicle(session_id, node_id).await,
+                force,
+            } => self.backfill_chronicle(session_id, node_id, force).await,
             AdvanceThread {
                 session_id,
                 thread_id,
@@ -671,6 +694,10 @@ impl Engine {
                     .run("线索推进", self.advance(session_id, thread_id))
                     .await
             }
+            RefreshDirectorCues {
+                session_id,
+                profile_id,
+            } => Box::pin(self.refresh_director_cues(session_id, profile_id)).await,
             ConferDirector {
                 session_id,
                 profile_id,
@@ -722,6 +749,7 @@ impl Engine {
                 guidance,
                 profile_id,
                 regenerate,
+                retry_pending_user,
                 avoid_summary,
             } => {
                 Box::pin(self.preview_director(director::PreviewRequest {
@@ -730,6 +758,7 @@ impl Engine {
                     guidance,
                     profile_id,
                     regenerate,
+                    retry_pending_user,
                     avoid_summary,
                 }))
                 .await
@@ -843,6 +872,7 @@ impl Engine {
                 Ok(json!(node))
             }
             NextTurn {
+                retry_pending_user,
                 director_preview_id,
                 director_brief_override,
                 session_id,
@@ -852,7 +882,7 @@ impl Engine {
                     session_id,
                     profile_id,
                     chat::Reply {
-                        kind: chat::ReplyKind::NextTurn,
+                        kind: chat::ReplyKind::next(retry_pending_user),
                         content: None,
                         pre_patch: None,
                         scenario_kv_patch: vec![],
@@ -1132,15 +1162,37 @@ impl Engine {
                 }
                 Ok(json!(session))
             }
-            op @ (DeleteFromNode { .. }
+            op @ (SelectReplyVariant { .. }
+            | DeleteFromNode { .. }
             | ForkBranch { .. }
             | SwitchBranch { .. }
             | RestoreBookmark { .. }) => {
                 let task = self.task().await;
-                let (result, session_id, notice, deleted) = task
+                let engine = task.engine.clone();
+                let (result, rewind) = task
                     .write(move |c| {
                         let mut deleted = None;
+                        let mut result = None;
                         let (session, reason) = match op {
+                            SelectReplyVariant {
+                                session_id,
+                                node_id,
+                            } => {
+                                if engine.jobs.lock().unwrap().contains_key(&session_id) {
+                                    return Err(
+                                        Error::new("generation.busy", "本局正在生成。").into()
+                                    );
+                                }
+                                let s = story::get(c, &session_id)?;
+                                let (mut node, changed) =
+                                    story::select_reply_variant(c, &s, &node_id)?;
+                                engine.correct_pending(std::slice::from_mut(&mut node));
+                                if !changed {
+                                    return Ok((json!(node), None));
+                                }
+                                result = Some(json!(node));
+                                (s, "select_reply_variant")
+                            }
                             DeleteFromNode {
                                 session_id,
                                 node_id,
@@ -1148,6 +1200,7 @@ impl Engine {
                                 let s = story::get(c, &session_id)?;
                                 deleted = director::State::deleted(c, &s, &node_id)?;
                                 story::delete_from_node(c, &s, &node_id)?;
+                                result = Some(Value::Null);
                                 (s, "delete_from_node")
                             }
                             ForkBranch {
@@ -1169,21 +1222,17 @@ impl Engine {
                         };
                         let notice = hooks::Notice::rewind(c, &session, reason)?;
                         Ok((
-                            if reason == "delete_from_node" {
-                                Value::Null
-                            } else {
-                                json!(session)
-                            },
-                            session.id,
-                            notice,
-                            deleted,
+                            result.unwrap_or_else(|| json!(session)),
+                            Some((session.id, notice, deleted)),
                         ))
                     })
                     .await?;
-                self.director.reset(&session_id, deleted);
-                self.workers.clear_session(&session_id);
-                if let Some(notice) = notice {
-                    notice.send(task, self.trace(Category::System, id()));
+                if let Some((session_id, notice, deleted)) = rewind {
+                    self.director.reset(&session_id, deleted);
+                    self.workers.clear_session(&session_id);
+                    if let Some(notice) = notice {
+                        notice.send(task, self.trace(Category::System, id()));
+                    }
                 }
                 Ok(result)
             }
@@ -1542,6 +1591,7 @@ impl Engine {
                             | Backup { .. }
                             | Restore { .. }
                             | StopGeneration { .. }
+                            | RefreshDirectorCues { .. }
                             | ConferDirector { .. }
                             | ApplyDirectedTrack { .. }
                             | RollInstantCue { .. }
@@ -1550,6 +1600,7 @@ impl Engine {
                             | DiscardDirectorPreview { .. }
                             | NextTurn { .. }
                             | EditNode { .. }
+                            | SelectReplyVariant { .. }
                             | DeleteFromNode { .. }
                             | ForkBranch { .. }
                             | SwitchBranch { .. }
@@ -1575,6 +1626,17 @@ impl Engine {
         result
     }
 }
+fn brief_error(error: &Error) -> String {
+    error
+        .message
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(160)
+        .collect()
+}
+
 fn secret_error() -> Error {
     Error::new("model.secret_store", "无法访问系统密钥库。")
 }

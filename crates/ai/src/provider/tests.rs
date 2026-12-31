@@ -182,7 +182,7 @@ fn sampling_is_native_to_each_protocol() {
         json!({
             "maxOutputTokens":2048,"temperature":0.5,"topP":0.75,"topK":32,
             "frequencyPenalty":-0.25,"presencePenalty":1.0,
-            "thinkingConfig":{"thinkingBudget":1024,"includeThoughts":true}
+            "thinkingConfig":{"thinkingLevel":"high","includeThoughts":true}
         })
     );
     assert_eq!(
@@ -210,7 +210,7 @@ fn sampling_is_native_to_each_protocol() {
     p.thinking_budget = Some(0);
     assert_eq!(
         request(Gemini, "m", &[], &p)["generationConfig"]["thinkingConfig"],
-        json!({"thinkingBudget":0,"includeThoughts":false})
+        json!({"thinkingLevel":"high","includeThoughts":true})
     );
     let body = request(Anthropic, "m", &[], &p);
     assert_eq!(body["temperature"], 0.5);
@@ -681,6 +681,161 @@ async fn auth_status_takes_precedence_over_quota_text_even_for_custom_headers() 
     }
 }
 
+#[test]
+fn retry_after_accepts_seconds_and_http_dates_only() {
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let date = |seconds| httpdate::fmt_http_date(now + Duration::from_secs(seconds));
+    assert_eq!(retry_after_ms(&date(2), now), Some(2000));
+    assert_eq!(retry_after_ms(&date(120), now), Some(60_000));
+    assert_eq!(
+        retry_after_ms(&date(0), now + Duration::from_secs(2)),
+        Some(0)
+    );
+    assert_eq!(retry_after_ms(" 3 ", now), Some(3000));
+    for invalid in ["", "-1", "+1", "3.5", "later"] {
+        assert_eq!(retry_after_ms(invalid, now), None);
+    }
+}
+
+#[tokio::test]
+async fn short_retry_happens_once_and_preserves_status_alongside_request_id() {
+    for (status, delay, minimum) in [(429, "1", 1000), (500, "bad", 600), (503, "0", 600)] {
+        let server = Server::new().await;
+        let mut p = profile(OpenAiCompat, "test");
+        p.base_url = server.url.clone();
+        let provider = ChatProvider::new(p, None).unwrap();
+        let token = CancellationToken::new();
+        let serve = async {
+            let (mut socket, first) = server.accept().await;
+            let start = Instant::now();
+            Server::reply(
+                &mut socket,
+                status,
+                &format!("text/plain\r\nRetry-After: {delay}"),
+                "Quota exceeded for requests per minute",
+            )
+            .await;
+            let (mut socket, second) = server.accept().await;
+            assert!(start.elapsed() >= Duration::from_millis(minimum));
+            assert_eq!(first, second);
+            Server::reply(
+                &mut socket,
+                429,
+                "text/plain\r\nRetry-After: 2\r\nX-Request-Id: req-1",
+                "slow down",
+            )
+            .await;
+            server.accept().await
+        };
+        let err = tokio::select! {
+            result = provider.start(&[], &token) => result.err().unwrap(),
+            _ = serve => panic!("unexpected third attempt"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("retry timed out"),
+        };
+        assert_eq!(err.code, "provider.rate_limit");
+        assert_eq!(err.details.as_deref(), Some("request_id=req-1"));
+        assert_eq!(json!(err)["httpStatus"], 429);
+        assert_eq!(json!(err)["retryAfterMs"], 2000);
+    }
+}
+
+#[tokio::test]
+async fn quota_filter_and_long_delays_fail_without_retry() {
+    for (status, delay, body, code) in [
+        (
+            429,
+            1,
+            r#"{"error":{"code":"quota_exhausted","message":"rate limit"}}"#,
+            "provider.quota",
+        ),
+        (
+            429,
+            1,
+            r#"{"error":{"type":"insufficient_quota"}}"#,
+            "provider.quota",
+        ),
+        (429, 1, "额度已用尽", "provider.quota"),
+        (429, 1, "额度不足", "provider.quota"),
+        (429, 1, "insufficient_quota", "provider.quota"),
+        (
+            500,
+            1,
+            "content_policy_violation",
+            "provider.content_filter",
+        ),
+        (429, 4, "too many requests", "provider.rate_limit"),
+        (429, 4, "Quota exceeded (RPM)", "provider.rate_limit"),
+        (429, 4, "每分钟请求额度已用尽", "provider.rate_limit"),
+        (503, 90, "busy", "provider.uncertain"),
+        (400, 0, "invalid", "provider.rejected"),
+    ] {
+        let server = Server::new().await;
+        let mut p = profile(OpenAiCompat, "test");
+        p.base_url = server.url.clone();
+        let provider = ChatProvider::new(p, None).unwrap();
+        let token = CancellationToken::new();
+        let serve = async {
+            let (mut socket, _) = server.accept().await;
+            Server::reply(
+                &mut socket,
+                status,
+                &format!("text/plain\r\nRetry-After: {delay}"),
+                body,
+            )
+            .await;
+            server.accept().await
+        };
+        let err = tokio::select! {
+            result = provider.start(&[], &token) => result.err().unwrap(),
+            _ = serve => panic!("unexpected retry for {code}"),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("long wait for {code}"),
+        };
+        assert_eq!(err.code, code);
+        assert_eq!(err.http_status, Some(status));
+        assert_eq!(err.retry_after_ms, Some(delay.min(60) * 1000));
+    }
+}
+
+#[tokio::test]
+async fn send_timeout_before_headers_retries_once() {
+    let server = Server::new().await;
+    let mut p = profile(OpenAiCompat, "test");
+    p.base_url = server.url.clone();
+    let provider = ChatProvider::new(p, None).unwrap();
+    let token = CancellationToken::new();
+    let serve = async {
+        let (_held, _) = server.accept().await;
+        tokio::time::pause();
+        tokio::time::advance(FIRST).await;
+        tokio::time::resume();
+        let (mut socket, _) = server.accept().await;
+        Server::reply(&mut socket, 200, "text/event-stream", "data: [DONE]\n\n").await;
+    };
+    let (result, ()) = tokio::join!(provider.start(&[], &token), serve);
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_aborts_retry_delay() {
+    let server = Server::new().await;
+    let mut p = profile(OpenAiCompat, "test");
+    p.base_url = server.url.clone();
+    let provider = ChatProvider::new(p, None).unwrap();
+    let token = CancellationToken::new();
+    let serve = async {
+        let (mut socket, _) = server.accept().await;
+        Server::reply(&mut socket, 503, "text/plain\r\nRetry-After: 3", "busy").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        token.cancel();
+        server.accept().await
+    };
+    tokio::select! {
+        result = provider.start(&[], &token) => assert_eq!(result.err().unwrap().code, "job.cancelled"),
+        _ = serve => panic!("retried after cancellation"),
+        _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("cancellation stalled"),
+    }
+}
+
 async fn held_stream(body: &str) -> (ChatStream, tokio::net::TcpStream) {
     let server = Server::new().await;
     let mut p = profile(OpenAiCompat, "test");
@@ -769,7 +924,10 @@ async fn broken_transport_returns_the_already_delivered_text() {
         "半封信"
     );
     drop(socket);
-    let error = stream.next(&token).await.unwrap_err();
+    let error = tokio::select! {
+        result = stream.next(&token) => result.unwrap_err(),
+        _ = server.accept() => panic!("retried after receiving prose and reasoning"),
+    };
     assert_eq!(error.error.code, "provider.uncertain");
     assert_eq!(error.partial_content, "半封信");
     assert_eq!(error.partial_thinking, "想");
@@ -1229,7 +1387,18 @@ fn reasoning_effort_auto_off_and_levels_follow_protocol() {
         if effort.is_none() {
             assert!(responses.get("reasoning").is_none());
         }
-        for model in ["gemini-3.8-flash", "pg-gemini-3.8-flash"] {
+        let modern = if effort == Some(E::None) {
+            Some("minimal")
+        } else {
+            wire
+        };
+        for (model, level) in [
+            ("gemini-3.8-flash", level),
+            ("pg-gemini-3.8-flash", level),
+            ("pg-gemini-4-carbon", modern),
+            ("gemini-helium", modern),
+            ("other", modern),
+        ] {
             let config = &request(Gemini, model, &[], &p)["generationConfig"];
             assert_eq!(
                 config.get("thinkingConfig"),
@@ -1256,10 +1425,51 @@ fn reasoning_effort_auto_off_and_levels_follow_protocol() {
         128
     );
     p.reasoning_effort = Some(E::None);
-    for model in ["pg-gemini-2.5-pro", "other"] {
+    assert_eq!(
+        request(Gemini, "pg-gemini-2.5-pro", &[], &p)["generationConfig"]["thinkingConfig"],
+        json!({"thinkingBudget":0,"includeThoughts":false})
+    );
+    assert_eq!(
+        request(Gemini, "other", &[], &p)["generationConfig"]["thinkingConfig"],
+        json!({"thinkingLevel":"minimal","includeThoughts":false})
+    );
+}
+
+#[test]
+fn gemini_explicit_budget_without_effort_is_sent_unchanged() {
+    for model in [
+        "gemini-3-pro",
+        "pg-gemini-4-carbon",
+        "gemini-helium",
+        "other",
+    ] {
+        let mut p = profile(Gemini, model);
+        for b in [0, 1234] {
+            p.thinking_budget = Some(b);
+            assert_eq!(
+                request(Gemini, model, &[], &p)["generationConfig"]["thinkingConfig"],
+                json!({"thinkingBudget":b,"includeThoughts":b>0}),
+                "{model}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gemini_25_maps_effort_to_budget() {
+    use api::ReasoningEffort as E;
+    let mut p = profile(Gemini, "models/GEMINI-2.5-flash");
+    for (effort, b) in [
+        (E::None, 0),
+        (E::Low, 1024),
+        (E::Medium, 8192),
+        (E::High, 16384),
+        (E::Xhigh, 24576),
+    ] {
+        p.reasoning_effort = Some(effort);
         assert_eq!(
-            request(Gemini, model, &[], &p)["generationConfig"]["thinkingConfig"],
-            json!({"thinkingBudget":0,"includeThoughts":false})
+            request::build(&p, &[], &[], false).unwrap()["generationConfig"]["thinkingConfig"],
+            json!({"thinkingBudget":b,"includeThoughts":b>0})
         );
     }
 }

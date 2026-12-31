@@ -558,11 +558,15 @@ async fn provider_errors_are_only_in_redacted_diagnostics() {
 }
 
 #[tokio::test]
-async fn style_blocks_render_once_in_order_and_are_validated() {
+async fn style_axes_and_blocks_render_once_in_order_and_are_validated() {
     let f = Fixture::new().await;
     let put = |blocks: Value| {
         json!({"type":"put_narrative_style","value":{
-            "name":"试写","instructions":"  {{user}}看向{{char}}  ","isDefault":true,"blocks":blocks
+            "name":"试写","instructions":"  {{user}}看向{{char}}  ","isDefault":true,"blocks":blocks,
+            "axes":[{"label":"文体","selected":"dialogue","options":[
+                {"label":"独白","id":"mono","content":"未启用的独白"},
+                {"label":"对白","id":"dialogue","content":"  {{user}}先开口  ","anchor":"{{char}}回应{{user}}"}
+            ]}]
         }})
     };
     let bad = f.request("command", put(json!([{"title":"  "}]))).await;
@@ -590,7 +594,13 @@ async fn style_blocks_render_once_in_order_and_are_validated() {
     let raw = request.await.unwrap();
     let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
     let system = body["messages"][0]["content"].as_str().unwrap();
-    assert!(system.contains("我看向小岚\n\n乙小岚\n\n甲我"));
+    assert!(system.contains("我看向小岚\n\n我先开口\n\n乙小岚\n\n甲我"));
+    assert!(!system.contains("未启用的独白"));
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("本轮约束：小岚回应我。")
+    );
     assert!(!system.contains("隐藏段落"));
 }
 
@@ -2476,14 +2486,20 @@ async fn invalid_inline_hook_images_fail_before_transport() {
 }
 
 #[tokio::test]
-async fn next_turn_style_axes_change_only_the_scene_tail() {
+async fn next_turn_style_axes_update_rules_and_scene_tail() {
     let f = Fixture::new().await;
     let s = f.session().await;
     let mut style = s["scenarioSnapshot"]["style"].clone();
-    let mut prefix = String::new();
     for i in 0..2 {
         if i == 1 {
-            style["controls"] = json!({"pov":"second_person","pace":"fast","length":"detailed","agency":"light_mirror"});
+            for (axis, selected) in style["axes"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(["second", "fast", "detailed", "semi"])
+            {
+                axis["selected"] = json!(selected);
+            }
             f.cmd(json!({"type":"update_session","sessionId":s["id"],"styleOverride":style}))
                 .await;
         }
@@ -2500,14 +2516,20 @@ async fn next_turn_style_axes_change_only_the_scene_tail() {
             tail.contains("续写指引：紧接上一楼末尾自然推进，不重复前文已写内容，保留玩家决定权。")
         );
         let anchor = tail.lines().find(|l| l.starts_with("本轮约束")).unwrap();
-        assert!(anchor.chars().count() <= 120);
+        assert!(anchor.chars().count() <= api::STYLE_TAIL_ANCHOR_MAX_CHARS);
+        assert!(
+            anchor.ends_with(
+                " · 禁否定对照与紫文 · 道具翻篇，停在具体事件或抉择点，禁景物静物收尾。"
+            )
+        );
         assert!(!system.contains("本轮约束"));
         if i == 0 {
-            prefix = system.to_owned();
-            assert!(anchor.contains("严格保留"));
+            assert!(system.contains("严格防抢话") && system.contains("叙事速度采用标准推进"));
+            assert!(anchor.contains("防抢话"));
         } else {
-            assert_eq!(prefix.as_bytes(), system.as_bytes());
-            for text in ["第二人称", "快推进", "1400–2200", "仅可轻承接"] {
+            assert!(!system.contains("严格防抢话"));
+            for text in ["第二人称", "快推进", "1400–2200", "半抢话"] {
+                assert!(system.contains(text));
                 assert!(anchor.contains(text));
             }
         }
@@ -2540,7 +2562,7 @@ async fn stale_finish_after_prose_keeps_the_user_message() {
         "寄信"
     );
     let mut style = s["styleOverride"].clone();
-    style["controls"]["pace"] = json!("fast");
+    style["axes"][1]["selected"] = json!("fast");
     f.cmd(json!({"type":"update_session","sessionId":s["id"],"styleOverride":style}))
         .await;
     socket.write_all(b"data: [DONE]\n\n").await.unwrap();
@@ -2571,7 +2593,7 @@ async fn pending_reply_rejects_local_style_edits_but_accepts_display_changes() {
             .cmd(json!({"type":"send_message","sessionId":s["id"],"content":"  "}))
             .await;
         if stale {
-            style["controls"]["pace"] = json!("fast");
+            style["axes"][1]["selected"] = json!("fast");
         } else {
             style["summary"] = json!("只改摘要");
         }
@@ -2609,13 +2631,16 @@ async fn tight_wire_budget_preserves_direction_and_static_hook_across_axes() {
         let mut prefix = None;
         let text = "字".repeat(if with_hook { 1500 } else { 2120 });
         let guidance = "保留灯光".repeat(50);
-        let mut style = json!({"instructions":"简洁叙事。"});
+        let mut style = json!({"instructions":"简洁叙事。","axes":[{"label":"提醒","selected":"short","options":[
+            {"id":"short","label":"简短","anchor":"简短"},
+            {"id":"long","label":"详细","anchor":"字".repeat(api::STYLE_TAIL_ANCHOR_MAX_CHARS)}
+        ]}]});
         let s = f
             .cmd(json!({"type":"create_session","inlineScenario":{"style":style}}))
             .await;
         for detailed in [false, true] {
             if detailed {
-                style["controls"] = json!({"pov":"second_person","pace":"fast","length":"detailed","agency":"light_mirror"});
+                style["axes"][0]["selected"] = json!("long");
                 f.cmd(json!({"type":"update_session","sessionId":s["id"],"styleOverride":style}))
                     .await;
             }

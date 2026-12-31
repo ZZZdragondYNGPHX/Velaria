@@ -111,6 +111,9 @@
     "remote_media_cache_stats": {
       "$ref": "#/$defs/RemoteMediaCacheStats"
     },
+    "reply_variants": {
+      "$ref": "#/$defs/ReplyVariants"
+    },
     "request": {
       "$ref": "#/$defs/Request"
     },
@@ -182,6 +185,7 @@
     "session",
     "reference",
     "node",
+    "reply_variants",
     "hit",
     "media",
     "annotation",
@@ -2754,6 +2758,10 @@
         {
           "type": "object",
           "properties": {
+            "force": {
+              "type": "boolean",
+              "default": false
+            },
             "nodeId": {
               "type": "string"
             },
@@ -3445,6 +3453,29 @@
         {
           "type": "object",
           "properties": {
+            "profileId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "refresh_director_cues"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "sessionId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "history": {
               "type": "array",
               "default": [],
@@ -3598,6 +3629,10 @@
               ]
             },
             "regenerate": {
+              "type": "boolean",
+              "default": false
+            },
+            "retryPendingUser": {
               "type": "boolean",
               "default": false
             },
@@ -3773,6 +3808,10 @@
                 "null"
               ]
             },
+            "retryPendingUser": {
+              "type": "boolean",
+              "default": false
+            },
             "sessionId": {
               "type": "string"
             },
@@ -3856,6 +3895,27 @@
           "required": [
             "type",
             "sessionId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "nodeId": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "select_reply_variant"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "sessionId",
+            "nodeId"
           ]
         },
         {
@@ -4720,6 +4780,13 @@
             "turnsSincePlan": 0
           }
         },
+        "backstageError": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "backstageRunning": {
           "type": "boolean",
           "default": false
@@ -4841,8 +4908,25 @@
             "null"
           ]
         },
+        "httpStatus": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
         "message": {
           "type": "string"
+        },
+        "retryAfterMs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         }
       },
       "additionalProperties": false,
@@ -6808,50 +6892,21 @@
       },
       "additionalProperties": false
     },
-    "NarrativeLength": {
-      "type": "string",
-      "enum": [
-        "adaptive",
-        "concise",
-        "medium",
-        "detailed"
-      ]
-    },
-    "NarrativePace": {
-      "type": "string",
-      "enum": [
-        "adaptive",
-        "slow",
-        "standard",
-        "fast"
-      ]
-    },
-    "NarrativePov": {
-      "type": "string",
-      "enum": [
-        "auto",
-        "first_person",
-        "second_person",
-        "third_person"
-      ]
-    },
     "NarrativeStyle": {
       "type": "object",
       "properties": {
+        "axes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/StyleAxis"
+          }
+        },
         "blocks": {
           "type": "array",
           "default": [],
           "items": {
             "$ref": "#/$defs/StyleBlock"
-          }
-        },
-        "controls": {
-          "$ref": "#/$defs/StyleControls",
-          "default": {
-            "agency": "strict",
-            "length": "adaptive",
-            "pace": "adaptive",
-            "pov": "auto"
           }
         },
         "deletedAt": {
@@ -6901,6 +6956,13 @@
           "items": {
             "$ref": "#/$defs/PassageCard"
           }
+        },
+        "chronicleError": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         },
         "chronicleStatus": {
           "type": [
@@ -7184,14 +7246,6 @@
         "public",
         "actor",
         "director"
-      ]
-    },
-    "PlayerAgency": {
-      "type": "string",
-      "enum": [
-        "strict",
-        "light_mirror",
-        "co_write"
       ]
     },
     "PlayerOverrideMode": {
@@ -8677,6 +8731,23 @@
         {
           "type": "object",
           "properties": {
+            "sessionId": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "list_reply_variants"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "sessionId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "kind": {
               "anyOf": [
                 {
@@ -9042,6 +9113,81 @@
       "enum": [
         "single",
         "nai_multi_panel"
+      ]
+    },
+    "ReplyVariant": {
+      "type": "object",
+      "properties": {
+        "commitId": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "finishReason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FinishReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "modelName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nodeId": {
+          "type": "string"
+        },
+        "preview": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "nodeId",
+        "commitId",
+        "createdAt",
+        "preview"
+      ]
+    },
+    "ReplyVariants": {
+      "type": "object",
+      "properties": {
+        "activeIndex": {
+          "description": "Zero-based position in creation order.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "activeNodeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parentCommitId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReplyVariant"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "activeIndex",
+        "variants"
       ]
     },
     "Request": {
@@ -10339,10 +10485,15 @@
         "id": {
           "type": "string"
         },
+        "isOpening": {
+          "type": "boolean",
+          "default": false
+        },
         "meta": {
           "$ref": "#/$defs/NodeMeta",
           "default": {
             "cards": [],
+            "chronicleError": null,
             "chronicleStatus": null,
             "dice": [],
             "director": null,
@@ -10498,6 +10649,53 @@
       },
       "additionalProperties": false
     },
+    "StyleAxis": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "default": ""
+        },
+        "label": {
+          "type": "string",
+          "default": ""
+        },
+        "options": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/StyleAxisOption"
+          }
+        },
+        "selected": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
+    },
+    "StyleAxisOption": {
+      "type": "object",
+      "properties": {
+        "anchor": {
+          "type": "string",
+          "default": ""
+        },
+        "content": {
+          "type": "string",
+          "default": ""
+        },
+        "id": {
+          "type": "string",
+          "default": ""
+        },
+        "label": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
+    },
     "StyleBlock": {
       "type": "object",
       "properties": {
@@ -10523,6 +10721,13 @@
     "StyleCatalog": {
       "type": "object",
       "properties": {
+        "axes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/StyleAxis"
+          }
+        },
         "components": {
           "type": "array",
           "default": [],
@@ -10566,28 +10771,6 @@
         "title": {
           "type": "string",
           "default": ""
-        }
-      },
-      "additionalProperties": false
-    },
-    "StyleControls": {
-      "type": "object",
-      "properties": {
-        "agency": {
-          "$ref": "#/$defs/PlayerAgency",
-          "default": "strict"
-        },
-        "length": {
-          "$ref": "#/$defs/NarrativeLength",
-          "default": "adaptive"
-        },
-        "pace": {
-          "$ref": "#/$defs/NarrativePace",
-          "default": "adaptive"
-        },
-        "pov": {
-          "$ref": "#/$defs/NarrativePov",
-          "default": "auto"
         }
       },
       "additionalProperties": false

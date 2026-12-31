@@ -452,12 +452,6 @@ pub struct WorldSeedEntity {
     pub visibility: Visibility,
 }
 
-tags!(NarrativePov {
-    Auto,
-    FirstPerson,
-    SecondPerson,
-    ThirdPerson
-});
 tags!(NarrativePace {
     Adaptive,
     Slow,
@@ -470,18 +464,25 @@ tags!(NarrativeLength {
     Medium,
     Detailed
 });
-tags!(PlayerAgency {
-    Strict,
-    LightMirror,
-    CoWrite
-});
 
-record!(StyleControls {
-    pov: NarrativePov,
-    pace: NarrativePace,
-    length: NarrativeLength,
-    agency: PlayerAgency,
-});
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct StyleAxisOption {
+    pub id: String,
+    pub label: String,
+    pub content: String,
+    pub anchor: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct StyleAxis {
+    pub id: String,
+    pub label: String,
+    pub selected: String,
+    pub options: Vec<StyleAxisOption>,
+}
+
 record!(StyleComponent {
     id: String,
     category: String,
@@ -492,6 +493,7 @@ record!(StyleComponent {
 });
 record!(StyleCatalog {
     recipes: Vec<NarrativeStyle>,
+    axes: Vec<StyleAxis>,
     components: Vec<StyleComponent>,
 });
 record!(StyleReviewResult {
@@ -520,7 +522,7 @@ pub struct NarrativeStyle {
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
-    pub controls: StyleControls,
+    pub axes: Vec<StyleAxis>,
     pub blocks: Vec<StyleBlock>,
     pub is_default: bool,
     pub deleted_at: Option<i64>,
@@ -578,6 +580,8 @@ pub struct StoryRef {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoryNode {
     pub id: String,
+    #[serde(default)]
+    pub is_opening: bool,
     pub commit_id: String,
     pub session_id: String,
     pub depth: i64,
@@ -590,6 +594,27 @@ pub struct StoryNode {
     #[serde(default)]
     pub meta: NodeMeta,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplyVariant {
+    pub node_id: String,
+    pub commit_id: String,
+    pub created_at: i64,
+    pub model_name: Option<String>,
+    pub preview: String,
+    pub finish_reason: Option<FinishReason>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplyVariants {
+    pub parent_commit_id: Option<String>,
+    pub active_node_id: Option<String>,
+    /// Zero-based position in creation order.
+    pub active_index: u32,
+    pub variants: Vec<ReplyVariant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

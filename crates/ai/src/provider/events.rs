@@ -97,13 +97,9 @@ impl Events {
             || v["status"] == "failed"
         {
             let text = v.to_string();
-            let quota = quota_error(&text);
+            let rejection = provider_rejection(&text);
             log.error(text);
-            return Err(if quota {
-                quota_exceeded()
-            } else {
-                protocol_error("Provider stream error")
-            });
+            return Err(rejection.unwrap_or_else(|| protocol_error("Provider stream error")));
         }
         let mut part = ChatDelta::default();
         let reason = match kind {

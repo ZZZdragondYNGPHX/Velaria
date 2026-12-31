@@ -152,11 +152,82 @@ fn redact_secret(mut text: String, secret: &str) -> String {
 fn diagnostic(body: &str, secret: &str) {
     let _ = PROVIDER_DIAGNOSTIC.try_with(|log| log(&redact_secret(body.to_owned(), secret)));
 }
-fn quota_error(text: &str) -> bool {
+fn provider_rejection(text: &str) -> Option<Error> {
     let text = text.to_ascii_lowercase();
-    ["quota", "credit", "balance", "billing", "余额", "额度"]
-        .iter()
-        .any(|key| text.contains(key))
+    let contains = |terms: &[&str]| terms.iter().any(|term| text.contains(term));
+    // Explicit billing codes take precedence over rate-limit wording in the message.
+    let billing_code = serde_json::from_str::<Value>(&text).is_ok_and(|body| {
+        let error = body.get("error").unwrap_or(&body);
+        ["code", "type"].iter().any(|key| {
+            matches!(
+                error[*key].as_str(),
+                Some("quota_exhausted" | "insufficient_quota")
+            )
+        })
+    });
+    if billing_code
+        || contains(&[
+            "exceeded your current quota",
+            "insufficient balance",
+            "insufficient_balance",
+            "credit balance is too low",
+            "insufficient credits",
+            "out of credits",
+            "credit balance exhausted",
+            "billing_hard_limit",
+            "余额不足",
+        ])
+        || (contains(&[
+            "quota_exhausted",
+            "insufficient_quota",
+            "quota exhausted",
+            "quota exceeded",
+            "quota_exceeded",
+            "额度不足",
+            "额度耗尽",
+            "额度已用尽",
+            "配额已用尽",
+        ]) && !contains(&[
+            "per minute",
+            "per second",
+            "rpm",
+            "tpm",
+            "rate limit",
+            "rate_limit",
+            "每分钟",
+            "每秒",
+        ]))
+    {
+        Some(quota_exceeded())
+    } else if contains(&[
+        "content_filter",
+        "content_policy_violation",
+        "content filter",
+        "content policy violation",
+        "data_inspection_failed",
+        "blocked by safety",
+        "内容审核未通过",
+        "内容被过滤",
+    ]) {
+        Some(Error::new(
+            "provider.content_filter",
+            "服务商的内容策略拦截了本次回应。",
+        ))
+    } else {
+        None
+    }
+}
+
+fn retry_after_ms(header: &str, now: std::time::SystemTime) -> Option<u64> {
+    let header = header.trim();
+    if header.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(header.parse::<u64>().ok()?.min(60) * 1000);
+    }
+    let delay = httpdate::parse_http_date(header)
+        .ok()?
+        .duration_since(now)
+        .unwrap_or_default();
+    Some(delay.as_millis().min(60_000) as u64)
 }
 
 fn quota_exceeded() -> Error {
@@ -164,14 +235,23 @@ fn quota_exceeded() -> Error {
 }
 
 async fn check_response(response: &mut Response, log_secret: Option<&str>) -> Result<()> {
-    check_http(response, log_secret, None, "").await
+    check_http(response, log_secret, None, false).await
+}
+
+fn short_retry_ms(error: &Error) -> Option<u64> {
+    let wait = error.retry_after_ms.unwrap_or_default().max(600);
+    let transient = matches!(
+        (error.code.as_str(), error.http_status),
+        ("provider.rate_limit", Some(429)) | ("provider.uncertain", Some(500 | 502..=504))
+    );
+    (transient && wait <= 3000).then_some(wait)
 }
 
 async fn check_http(
     response: &mut Response,
     log_secret: Option<&str>,
     provider: Option<&provider::LogContext>,
-    retry: &str,
+    can_retry: bool,
 ) -> Result<()> {
     let Err(mut error) = check_status(response, log_secret.unwrap_or_default()) else {
         return Ok(());
@@ -188,12 +268,18 @@ async fn check_http(
     })
     .await;
     let body = String::from_utf8_lossy(&bytes);
-    if error.code != "provider.auth" && quota_error(&body) {
-        error = quota_exceeded();
-        error.details = Some(format!("HTTP {}", response.status().as_u16()));
+    if !matches!(error.code.as_str(), "provider.auth" | "provider.quota")
+        && let Some(rejection) = provider_rejection(&body)
+    {
+        error.code = rejection.code;
+        error.message = rejection.message;
     }
     if log_secret.is_some() || provider.is_some() {
-        let mut details = format!("HTTP {}{retry} · {}", response.status(), response.url());
+        let mut details = format!("HTTP {}", response.status());
+        if can_retry && let Some(wait) = short_retry_ms(&error) {
+            details.push_str(&format!("，{wait}ms 后重试一次"));
+        }
+        details.push_str(&format!(" · {}", response.url()));
         for (name, value) in response.headers() {
             if !provider::sensitive_header(name.as_str()) {
                 details.push_str(&format!(
@@ -221,22 +307,19 @@ fn check_status(response: &Response, secret: &str) -> Result<()> {
         return Ok(());
     }
     let status = response.status().as_u16();
-    if status == 402 {
-        return Err(quota_exceeded().detail("HTTP 402"));
-    }
-    let code = if matches!(status, 401 | 403) {
-        "provider.auth"
-    } else if status >= 500 {
-        "provider.uncertain"
-    } else {
-        "provider.rejected"
+    let mut error = match status {
+        401 | 403 => Error::new("provider.auth", "模型服务未接受当前密钥，请检查服务设置。"),
+        402 => quota_exceeded(),
+        429 => Error::new("provider.rate_limit", "模型服务请求过于频繁，请稍后重试。"),
+        500.. => Error::new("provider.uncertain", "模型服务未完成这次请求。"),
+        _ => Error::new("provider.rejected", "模型服务未完成这次请求。"),
     };
-    let message = match status {
-        401 | 403 => "模型服务未接受当前密钥，请检查服务设置。",
-        429 => "模型服务暂时繁忙，请稍后继续。",
-        _ => "模型服务未完成这次请求。",
-    };
-    let mut error = Error::new(code, message);
+    error.http_status = Some(status);
+    error.retry_after_ms = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| retry_after_ms(v, std::time::SystemTime::now()));
     error.details = Some(format!("HTTP {status}"));
     if let Some(request_id) = response
         .headers()
@@ -253,14 +336,10 @@ fn check_status(response: &Response, secret: &str) -> Result<()> {
 }
 
 fn network_error(error: reqwest::Error) -> Error {
-    transport_error(error, None, "")
+    transport_error(error, None)
 }
 
-fn transport_error(
-    error: reqwest::Error,
-    log: Option<&provider::LogContext>,
-    retry: &str,
-) -> Error {
+fn transport_error(error: reqwest::Error, log: Option<&provider::LogContext>) -> Error {
     use std::error::Error as _;
     let kind = if error.is_timeout() {
         "timeout"
@@ -288,7 +367,7 @@ fn transport_error(
     } else {
         ""
     };
-    let details = format!("{kind}{tls}{retry} · {target} · {error}{chain}");
+    let details = format!("{kind}{tls} · {target} · {error}{chain}");
     if let Some(log) = log {
         log.error(details);
     } else {

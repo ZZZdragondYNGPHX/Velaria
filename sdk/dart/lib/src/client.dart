@@ -422,8 +422,16 @@ final class NativeClient {
     CommandAdvanceThread(sessionId: sessionId, threadId: threadId),
     Thread.fromJson,
   );
-  Future<NodeMeta> backfillChronicle(String sessionId, String nodeId) => _put(
-    CommandBackfillChronicle(sessionId: sessionId, nodeId: nodeId),
+  Future<NodeMeta> backfillChronicle(
+    String sessionId,
+    String nodeId, {
+    bool force = false,
+  }) => _put(
+    CommandBackfillChronicle(
+      sessionId: sessionId,
+      nodeId: nodeId,
+      force: force,
+    ),
     NodeMeta.fromJson,
   );
 
@@ -664,6 +672,12 @@ final class NativeClient {
       _list(QueryListSessions(page: page), Session.fromJson);
   Future<List<StoryNode>> story(String sessionId, {Page page = const Page()}) =>
       _list(QueryStory(sessionId: sessionId, page: page), StoryNode.fromJson);
+  Future<ReplyVariants> listReplyVariants(String sessionId) =>
+      _get(QueryListReplyVariants(sessionId: sessionId), ReplyVariants.fromJson);
+  Future<StoryNode> selectReplyVariant(String sessionId, String nodeId) => _put(
+    CommandSelectReplyVariant(sessionId: sessionId, nodeId: nodeId),
+    StoryNode.fromJson,
+  );
   Future<StoryNode> appendMessage(
     String sessionId,
     String content, {
@@ -687,6 +701,7 @@ final class NativeClient {
     String? guidance,
     String? profileId,
     bool regenerate = false,
+    bool retryPendingUser = false,
     String? avoidSummary,
   }) => _put(
     CommandPreviewDirector(
@@ -695,6 +710,7 @@ final class NativeClient {
       guidance: guidance,
       profileId: profileId,
       regenerate: regenerate,
+      retryPendingUser: retryPendingUser,
       avoidSummary: avoidSummary,
     ),
     DirectorPreviewResult.fromJson,
@@ -707,6 +723,13 @@ final class NativeClient {
   ) as bool;
   Future<DirectorStateView> directorState(String sessionId) => _get(
     QueryDirectorState(sessionId: sessionId),
+    DirectorStateView.fromJson,
+  );
+  Future<DirectorStateView> refreshDirectorCues(
+    String sessionId, {
+    String? profileId,
+  }) => _put(
+    CommandRefreshDirectorCues(sessionId: sessionId, profileId: profileId),
     DirectorStateView.fromJson,
   );
   Future<DirectorConferResult> conferDirector(
@@ -787,12 +810,14 @@ final class NativeClient {
     String? profileId,
     String? directorPreviewId,
     DirectorBriefPatch? directorBriefOverride,
+    bool retryPendingUser = false,
   }) => _put(
     CommandNextTurn(
       sessionId: sessionId,
       profileId: profileId,
       directorPreviewId: directorPreviewId,
       directorBriefOverride: directorBriefOverride,
+      retryPendingUser: retryPendingUser,
     ),
     Generation.fromJson,
   );

@@ -1,104 +1,16 @@
 import 'package:flutter/material.dart';
-import 'package:interactive_client/interactive_client.dart' as sdk;
 
 import '../../app/theme.dart';
 import '../../design/design.dart';
 import '../../state/app_controller.dart';
 import '../../state/models.dart';
-import '../settings/media_atelier_widgets.dart';
 
-class StyleAxes extends StatelessWidget {
-  const StyleAxes(this.value, this.onChanged, {super.key});
-  final StyleControlsVm value;
-  final ValueChanged<StyleControlsVm> onChanged;
+export 'style_axes_editor.dart' show StyleAxes, StyleAxesManager;
 
-  @override
-  Widget build(BuildContext context) {
-    Widget axis<T extends Enum>(
-      String label,
-      T selected,
-      List<T> options,
-      List<String> labels,
-      StyleControlsVm Function(T) update,
-    ) => DropdownButtonFormField<T>(
-      key: ValueKey((label, selected)),
-      isExpanded: true,
-      initialValue: selected,
-      decoration: InputDecoration(labelText: label, isDense: true),
-      items: [
-        for (final (i, item) in options.indexed)
-          DropdownMenuItem(value: item, child: Text(labels[i])),
-      ],
-      onChanged: (item) {
-        if (item != null) onChanged(update(item));
-      },
-    );
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        AtelierResponsiveRow(
-          breakpoint: 380,
-          children: [
-            axis(
-              '人称',
-              value.pov,
-              sdk.NarrativePov.values,
-              ['跟随剧本', '第一人称', '第二人称', '第三人称'],
-              (v) => StyleControlsVm(
-                pov: v,
-                pace: value.pace,
-                length: value.length,
-                agency: value.agency,
-              ),
-            ),
-            axis(
-              '推进速度',
-              value.pace,
-              sdk.NarrativePace.values,
-              ['自适应', '慢推进', '标准', '快推进'],
-              (v) => StyleControlsVm(
-                pov: value.pov,
-                pace: v,
-                length: value.length,
-                agency: value.agency,
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        AtelierResponsiveRow(
-          breakpoint: 380,
-          children: [
-            axis(
-              '篇幅',
-              value.length,
-              sdk.NarrativeLength.values,
-              ['自适应', '简短', '适中', '细写'],
-              (v) => StyleControlsVm(
-                pov: value.pov,
-                pace: value.pace,
-                length: v,
-                agency: value.agency,
-              ),
-            ),
-            axis(
-              '玩家授权',
-              value.agency,
-              sdk.PlayerAgency.values,
-              ['严格保留', '轻承接', '授权扩写'],
-              (v) => StyleControlsVm(
-                pov: value.pov,
-                pace: value.pace,
-                length: value.length,
-                agency: v,
-              ),
-            ),
-          ],
-        ),
-      ],
-    );
-  }
-}
+typedef StyleAssembleResult = ({
+  List<StyleAxisVm> axes,
+  List<StyleBlockVm> blocks,
+});
 
 class StyleAssembleButton extends StatelessWidget {
   const StyleAssembleButton({
@@ -109,7 +21,7 @@ class StyleAssembleButton extends StatelessWidget {
   });
   final LibraryController library;
   final StyleVm style;
-  final ValueChanged<List<StyleBlockVm>> onAdd;
+  final ValueChanged<StyleAssembleResult> onAdd;
 
   @override
   Widget build(BuildContext context) => VelaPillButton(
@@ -120,7 +32,7 @@ class StyleAssembleButton extends StatelessWidget {
     size: VelaButtonSize.sm,
     onPressed: () async {
       final catalog = library.getStyleCatalog();
-      final result = await showVelaSideSheet<List<StyleBlockVm>>(
+      final result = await showVelaSideSheet<StyleAssembleResult>(
         context: context,
         title: '从组件库拼装',
         width: 500,
@@ -154,40 +66,116 @@ class _Assembler extends StatefulWidget {
 
 class _AssemblerState extends State<_Assembler> {
   bool builtIn = true;
-  final selected = <(String, int), StyleBlockVm>{};
-  late final existing = {for (final b in widget.draft.blocks) b.id};
+  final selectedAxes = <(String, int), StyleAxisVm>{};
+  final selectedBlocks = <(String, int), StyleBlockVm>{};
+  late final existingAxisIds = {for (final a in widget.draft.axes) a.id};
+  late final existingBlockIds = {for (final b in widget.draft.blocks) b.id};
 
   void _insert() {
-    // 预留所有内置 ID，混拼时仅给冲突的外部块改名。
-    final used = {
-      ...existing,
-      for (final e in selected.entries)
+    // 预留所有内置 ID，混拼时仅给冲突的外部项改名。
+    final usedAxes = {
+      ...existingAxisIds,
+      for (final e in selectedAxes.entries)
         if (e.key.$1.isEmpty) e.value.id,
     };
-    final result = <StyleBlockVm>[];
-    for (final e in selected.entries) {
+    final axesResult = <StyleAxisVm>[];
+    for (final e in selectedAxes.entries) {
+      final a = e.value;
+      var id = a.id;
+      if (e.key.$1.isNotEmpty) {
+        final base = a.id.isEmpty ? 'axis' : a.id;
+        var n = 1;
+        while (id.isEmpty || !usedAxes.add(id)) {
+          id = '${base}_${++n}';
+        }
+      }
+      axesResult.add(a.copyWith(id: id));
+    }
+
+    final usedBlocks = {
+      ...existingBlockIds,
+      for (final e in selectedBlocks.entries)
+        if (e.key.$1.isEmpty) e.value.id,
+    };
+    final blocksResult = <StyleBlockVm>[];
+    for (final e in selectedBlocks.entries) {
       final b = e.value;
       var id = b.id;
       if (e.key.$1.isNotEmpty) {
+        final base = b.id.isEmpty ? 'blk' : b.id;
         var n = 1;
-        while (id.isEmpty || !used.add(id)) {
-          id = '${b.id}_${++n}';
+        while (id.isEmpty || !usedBlocks.add(id)) {
+          id = '${base}_${++n}';
         }
       }
-      result.add(b.copyWith(id: id));
+      blocksResult.add(b.copyWith(id: id));
     }
-    Navigator.pop(context, result);
+
+    Navigator.pop<StyleAssembleResult>(context, (
+      axes: axesResult,
+      blocks: blocksResult,
+    ));
   }
 
-  Widget _entry(
+  Widget _axisEntry(
+    (String, int) key,
+    StyleAxisVm axis, {
+    bool showAxisBadge = false,
+  }) {
+    final added = key.$1.isEmpty && existingAxisIds.contains(axis.id);
+    final optionSummary = axis.options
+        .map((o) => o.label)
+        .where((s) => s.isNotEmpty)
+        .join(' / ');
+    return CheckboxListTile(
+      key: ValueKey(('axis', key)),
+      contentPadding: EdgeInsets.zero,
+      controlAffinity: ListTileControlAffinity.leading,
+      activeColor: VelaTheme.of(context).teaGold,
+      title: Wrap(
+        spacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            axis.label.isEmpty ? axis.id : axis.label,
+            style: VelaTypography.ui(fontSize: 14, fontWeight: FontWeight.w600),
+          ),
+          if (showAxisBadge)
+            const VelaStatusBadge(label: '控制轴', tone: VelaBadgeTone.neutral),
+          if (added) const VelaStatusBadge(label: '已加入'),
+        ],
+      ),
+      subtitle: Text(
+        optionSummary.isEmpty ? '${axis.options.length} 个选项' : optionSummary,
+        maxLines: key.$1.isEmpty ? null : 2,
+        overflow: key.$1.isEmpty ? null : TextOverflow.ellipsis,
+        style: VelaTypography.ui(
+          fontSize: 12,
+          color: VelaTheme.of(context).inkSoft,
+        ),
+      ),
+      value: added || selectedAxes.containsKey(key),
+      onChanged: added
+          ? null
+          : (v) => setState(() {
+              if (v == true) {
+                selectedAxes[key] = axis;
+              } else {
+                selectedAxes.remove(key);
+              }
+            }),
+    );
+  }
+
+  Widget _blockEntry(
     (String, int) key,
     StyleBlockVm block,
     String summary, {
     bool recommended = false,
   }) {
-    final added = key.$1.isEmpty && existing.contains(block.id);
+    final added = key.$1.isEmpty && existingBlockIds.contains(block.id);
     return CheckboxListTile(
-      key: ValueKey(key),
+      key: ValueKey(('block', key)),
       contentPadding: EdgeInsets.zero,
       controlAffinity: ListTileControlAffinity.leading,
       activeColor: VelaTheme.of(context).teaGold,
@@ -214,25 +202,37 @@ class _AssemblerState extends State<_Assembler> {
           color: VelaTheme.of(context).inkSoft,
         ),
       ),
-      value: added || selected.containsKey(key),
+      value: added || selectedBlocks.containsKey(key),
       onChanged: added
           ? null
           : (v) => setState(() {
               if (v == true) {
-                selected[key] = block;
+                selectedBlocks[key] = block;
               } else {
-                selected.remove(key);
+                selectedBlocks.remove(key);
               }
             }),
     );
   }
 
+  String _submitLabel() {
+    final a = selectedAxes.length;
+    final b = selectedBlocks.length;
+    if (a == 0 && b == 0) return '加入所选（0 项）';
+    if (a > 0 && b > 0) return '加入所选（$a 轴 · $b 块）';
+    if (a > 0) return '加入所选（$a 轴）';
+    return '加入所选（$b 块）';
+  }
+
   @override
   Widget build(BuildContext context) {
+    final axes = widget.catalog.axes;
     final components = widget.catalog.components;
     final sources = widget.styles.where(
-      (s) => s.id != widget.draft.id && s.blocks.isNotEmpty,
+      (s) =>
+          s.id != widget.draft.id && (s.axes.isNotEmpty || s.blocks.isNotEmpty),
     );
+    final totalSelected = selectedAxes.length + selectedBlocks.length;
     return Padding(
       padding: const EdgeInsets.fromLTRB(18, 12, 18, 14),
       child: Column(
@@ -247,7 +247,7 @@ class _AssemblerState extends State<_Assembler> {
               options: [
                 VelaSegmentOption(
                   value: true,
-                  label: '内置组件（${components.length} 块）',
+                  label: '内置组件（${axes.length} 轴 / ${components.length} 块）',
                 ),
                 const VelaSegmentOption(value: false, label: '从已有风格抽块'),
               ],
@@ -260,7 +260,17 @@ class _AssemblerState extends State<_Assembler> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (builtIn)
+                  if (builtIn) ...[
+                    if (axes.isNotEmpty) ...[
+                      Padding(
+                        padding: const EdgeInsets.only(top: 12, bottom: 6),
+                        child: VelaSectionTitle(
+                          title: '内置控制轴（${axes.length} 轴）',
+                        ),
+                      ),
+                      const VelaHairlineDivider(),
+                      for (final (i, a) in axes.indexed) _axisEntry(('', i), a),
+                    ],
                     for (final category
                         in components.map((c) => c.category).toSet()) ...[
                       Padding(
@@ -270,7 +280,7 @@ class _AssemblerState extends State<_Assembler> {
                       const VelaHairlineDivider(),
                       for (final (i, c) in components.indexed)
                         if (c.category == category)
-                          _entry(
+                          _blockEntry(
                             ('', i),
                             StyleBlockVm(
                               id: c.id,
@@ -280,9 +290,9 @@ class _AssemblerState extends State<_Assembler> {
                             c.summary,
                             recommended: c.recommended,
                           ),
-                    ]
-                  else if (sources.isEmpty)
-                    const VelaEmptyState(title: '其他风格暂无规则块')
+                    ],
+                  ] else if (sources.isEmpty)
+                    const VelaEmptyState(title: '其他风格暂无控制轴或规则块')
                   else
                     for (final s in sources)
                       ExpansionTile(
@@ -290,8 +300,10 @@ class _AssemblerState extends State<_Assembler> {
                         tilePadding: EdgeInsets.zero,
                         title: Text(s.name),
                         children: [
+                          for (final (i, a) in s.axes.indexed)
+                            _axisEntry((s.id, i), a, showAxisBadge: true),
                           for (final (i, b) in s.blocks.indexed)
-                            _entry((s.id, i), b, b.content),
+                            _blockEntry((s.id, i), b, b.content),
                         ],
                       ),
                 ],
@@ -301,9 +313,10 @@ class _AssemblerState extends State<_Assembler> {
           const VelaHairlineDivider(),
           const SizedBox(height: 12),
           VelaPillButton(
-            label: '加入所选（${selected.length} 块）',
+            key: const Key('vela_style_assemble_submit'),
+            label: _submitLabel(),
             variant: VelaButtonVariant.primary,
-            onPressed: selected.isEmpty ? null : _insert,
+            onPressed: totalSelected == 0 ? null : _insert,
           ),
         ],
       ),

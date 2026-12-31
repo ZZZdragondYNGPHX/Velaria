@@ -281,11 +281,56 @@ class _WorldAndStateTab extends StatelessWidget {
     final visibleClaims = stage.epistemicStrict
         ? stage.claims.where((c) => c.visibleToActor).toList(growable: false)
         : stage.claims;
+    final pendingBackfills = stageController.pendingBackfillPassages;
+    final isBatching = stageController.isBatchBackfilling;
 
     return ListView(
       key: const Key('vela_backstage_world_tab'),
       padding: const EdgeInsets.fromLTRB(14, 14, 14, 24),
       children: <Widget>[
+        if (pendingBackfills.isNotEmpty || isBatching) ...<Widget>[
+          VelaPaperCard(
+            key: const Key('vela_backstage_backfill_banner'),
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+            borderRadius: VelaRadius.md,
+            child: Row(
+              children: <Widget>[
+                Icon(
+                  Icons.auto_fix_high_rounded,
+                  size: 14,
+                  color: theme.terracotta,
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    isBatching
+                        ? '补抽中 (${stageController.batchBackfillDone}/${stageController.batchBackfillTotal})'
+                        : '${pendingBackfills.length} 层待补抽记忆',
+                    style: VelaTypography.ui(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
+                      color: theme.ink,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                VelaPillButton(
+                  key: const Key('vela_backstage_backfill_all_btn'),
+                  label: isBatching
+                      ? VelaL10n.stage.backfillingChronicle
+                      : VelaL10n.stage.backfillAll,
+                  size: VelaButtonSize.sm,
+                  variant: VelaButtonVariant.gold,
+                  onPressed:
+                      isBatching || stageController.isAnyBackfillRunning
+                      ? null
+                      : () => stageController.backfillAllPendingChronicles(),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
         Material(
           color: Colors.transparent,
           child: ListTile(
